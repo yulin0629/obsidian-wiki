@@ -2,7 +2,8 @@
 """Run trigger evaluation for a skill description.
 
 Tests whether a skill's description causes Claude to trigger (read the skill)
-for a set of queries. Outputs results as JSON.
+for a set of queries. Outputs results as JSON. Backend errors, incomplete
+output and timeouts abort evaluation without producing scores.
 """
 
 import argparse
@@ -91,28 +92,23 @@ def run_single_query(
         )
 
         triggered = False
-        start_time = time.time()
+        start_time = time.monotonic()
         buffer = ""
         # Track state for stream event detection
         pending_tool_name = None
         accumulated_json = ""
 
         try:
-            while time.time() - start_time < timeout:
-                if process.poll() is not None:
-                    remaining = process.stdout.read()
-                    if remaining:
-                        buffer += remaining.decode("utf-8", errors="replace")
-                    break
-
+            while time.monotonic() - start_time < timeout:
                 ready, _, _ = select.select([process.stdout], [], [], 1.0)
                 if not ready:
                     continue
 
                 chunk = os.read(process.stdout.fileno(), 8192)
-                if not chunk:
+                if not chunk and not buffer.strip():
                     break
-                buffer += chunk.decode("utf-8", errors="replace")
+                # Parse the final buffered event even when stdout has no trailing newline.
+                buffer += chunk.decode("utf-8", errors="replace") if chunk else "\n"
 
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
@@ -138,7 +134,8 @@ def run_single_query(
                                     pending_tool_name = tool_name
                                     accumulated_json = ""
                                 else:
-                                    return False
+                                    pending_tool_name = None
+                                    accumulated_json = ""
 
                         elif se_type == "content_block_delta" and pending_tool_name:
                             delta = se.get("delta", {})
@@ -148,10 +145,12 @@ def run_single_query(
                                     return True
 
                         elif se_type in ("content_block_stop", "message_stop"):
-                            if pending_tool_name:
-                                return clean_name in accumulated_json
-                            if se_type == "message_stop":
-                                return False
+                            if pending_tool_name and clean_name in accumulated_json:
+                                return True
+                            pending_tool_name = None
+                            accumulated_json = ""
+                            # A text-only message is not proof of a successful run;
+                            # wait for the result event to distinguish API failures.
 
                     # Fallback: full assistant message
                     elif event.get("type") == "assistant":
@@ -165,17 +164,29 @@ def run_single_query(
                                 triggered = True
                             elif tool_name == "Read" and clean_name in tool_input.get("file_path", ""):
                                 triggered = True
-                            return triggered
+                            if triggered:
+                                return True
 
                     elif event.get("type") == "result":
+                        if event.get("is_error") or event.get("subtype", "success") != "success":
+                            raise RuntimeError("Claude returned an error result")
                         return triggered
+
+                if not chunk:
+                    break
+
+            if time.monotonic() - start_time >= timeout:
+                raise TimeoutError("Claude trigger evaluation timed out")
+            raise RuntimeError(
+                f"Claude ended without an evaluation result (exit code {process.poll()})"
+            )
         finally:
             # Clean up process on any exit path (return, exception, timeout)
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            process.stdout.close()
 
-        return triggered
     finally:
         if command_file.exists():
             command_file.unlink()
@@ -221,8 +232,9 @@ def run_eval(
             try:
                 query_triggers[query].append(future.result())
             except Exception as e:
-                print(f"Warning: query failed: {e}", file=sys.stderr)
-                query_triggers[query].append(False)
+                # Infrastructure failures must not become passing negative cases,
+                # or be used by run_loop to optimize a description.
+                raise RuntimeError("Trigger evaluation failed; no scores were produced") from e
 
     for query, triggers in query_triggers.items():
         item = query_items[query]
