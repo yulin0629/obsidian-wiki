@@ -1,5 +1,4 @@
 """Regression tests use a local fake CLI; no model calls are made."""
-import json
 import os
 from pathlib import Path
 import sys
@@ -32,15 +31,21 @@ if mode.startswith('error_after_'):
             'content_block':{'type':'tool_use','name':name}}}))
         print(json.dumps({'type':'stream_event','event':{'type':'content_block_stop'}}))
     mode = 'error_result'
-if mode == 'trigger':
+if mode.startswith('trigger'):
     name = next(pathlib.Path('.claude/commands').glob('*.md')).stem
     print(json.dumps({'type':'assistant','message':{'content':[
         {'type':'tool_use','name':'Skill','input':{'skill':name}}
     ]}}))
+    if mode == 'trigger_truncated':
+        sys.exit(0)
+    if mode == 'trigger_error':
+        mode = 'error_result'
 else:
     print(json.dumps({'type':'stream_event','event':{'type':'message_stop'}}))
-    print(json.dumps({'type':'result','subtype': 'error_during_execution' if mode == 'error_result' else 'success',
-        'is_error': mode == 'error_result'}), end='')
+print(json.dumps({'type':'result','subtype': 'error_during_execution' if mode == 'error_result' else 'success',
+    'is_error': mode == 'error_result'}), end='')
+if mode == 'trigger_exit_error':
+    sys.exit(7)
 """
 
 class TriggerEvaluationTests(unittest.TestCase):
@@ -69,7 +74,8 @@ class TriggerEvaluationTests(unittest.TestCase):
 
     def test_failures_are_not_negative_results_and_clean_up(self):
         for mode in ['error_result', 'exit_error', 'empty', 'malformed', 'timeout',
-                     'error_after_assistant', 'error_after_read', 'error_after_other_tool']:
+                     'error_after_assistant', 'error_after_read', 'error_after_other_tool',
+                     'trigger_error', 'trigger_truncated', 'trigger_exit_error']:
             with self.subTest(mode=mode):
                 with self.assertRaises((RuntimeError, TimeoutError)):
                     self.query(mode)

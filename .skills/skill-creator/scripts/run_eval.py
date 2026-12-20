@@ -6,15 +6,16 @@ for a set of queries. Outputs results as JSON. Backend errors, incomplete
 output and timeouts abort evaluation without producing scores.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
-import select
 import subprocess
 import sys
-import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 from scripts.utils import parse_skill_md
@@ -45,10 +46,17 @@ def run_single_query(
 
     Creates a command file in .claude/commands/ so it appears in Claude's
     available_skills list, then runs `claude -p` with the raw query.
-    Uses --include-partial-messages to detect triggering early from
-    stream events (content_block_start) rather than waiting for the
-    full assistant message, which only arrives after tool execution.
+    A tool invocation is provisional until the CLI finishes successfully.
     """
+    with command_file_for(project_root, skill_name, skill_description) as name:
+        return evaluate_query(query, name, timeout, project_root, model)
+
+
+@contextmanager
+def command_file_for(project_root, skill_name, skill_description):
+    # Concurrent trials of one description must see just one copy to choose from.
+    if not skill_name or any(c in skill_name for c in ("/", "\\")):
+        raise ValueError("Expected a skill name, not a path")
     unique_id = uuid.uuid4().hex[:8]
     clean_name = f"{skill_name}-skill-{unique_id}"
     project_commands_dir = Path(project_root) / ".claude" / "commands"
@@ -68,128 +76,50 @@ def run_single_query(
         )
         command_file.write_text(command_content)
 
-        cmd = [
-            "claude",
-            "-p", query,
-            "--output-format", "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-        ]
-        if model:
-            cmd.extend(["--model", model])
-
-        # Remove CLAUDECODE env var to allow nesting claude -p inside a
-        # Claude Code session. The guard is for interactive terminal conflicts;
-        # programmatic subprocess usage is safe.
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
-
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=project_root,
-            env=env,
-        )
-
-        triggered = False
-        start_time = time.monotonic()
-        buffer = ""
-        # Track state for stream event detection
-        pending_tool_name = None
-        accumulated_json = ""
-
-        try:
-            while time.monotonic() - start_time < timeout:
-                ready, _, _ = select.select([process.stdout], [], [], 1.0)
-                if not ready:
-                    continue
-
-                chunk = os.read(process.stdout.fileno(), 8192)
-                if not chunk and not buffer.strip():
-                    break
-                # Parse the final buffered event even when stdout has no trailing newline.
-                buffer += chunk.decode("utf-8", errors="replace") if chunk else "\n"
-
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    # Early detection via stream events
-                    if event.get("type") == "stream_event":
-                        se = event.get("event", {})
-                        se_type = se.get("type", "")
-
-                        if se_type == "content_block_start":
-                            cb = se.get("content_block", {})
-                            if cb.get("type") == "tool_use":
-                                tool_name = cb.get("name", "")
-                                if tool_name in ("Skill", "Read"):
-                                    pending_tool_name = tool_name
-                                    accumulated_json = ""
-                                else:
-                                    pending_tool_name = None
-                                    accumulated_json = ""
-
-                        elif se_type == "content_block_delta" and pending_tool_name:
-                            delta = se.get("delta", {})
-                            if delta.get("type") == "input_json_delta":
-                                accumulated_json += delta.get("partial_json", "")
-                                if clean_name in accumulated_json:
-                                    return True
-
-                        elif se_type in ("content_block_stop", "message_stop"):
-                            if pending_tool_name and clean_name in accumulated_json:
-                                return True
-                            pending_tool_name = None
-                            accumulated_json = ""
-                            # A text-only message is not proof of a successful run;
-                            # wait for the result event to distinguish API failures.
-
-                    # Fallback: full assistant message
-                    elif event.get("type") == "assistant":
-                        message = event.get("message", {})
-                        for content_item in message.get("content", []):
-                            if content_item.get("type") != "tool_use":
-                                continue
-                            tool_name = content_item.get("name", "")
-                            tool_input = content_item.get("input", {})
-                            if tool_name == "Skill" and clean_name in tool_input.get("skill", ""):
-                                triggered = True
-                            elif tool_name == "Read" and clean_name in tool_input.get("file_path", ""):
-                                triggered = True
-                            if triggered:
-                                return True
-
-                    elif event.get("type") == "result":
-                        if event.get("is_error") or event.get("subtype", "success") != "success":
-                            raise RuntimeError("Claude returned an error result")
-                        return triggered
-
-                if not chunk:
-                    break
-
-            if time.monotonic() - start_time >= timeout:
-                raise TimeoutError("Claude trigger evaluation timed out")
-            raise RuntimeError(
-                f"Claude ended without an evaluation result (exit code {process.poll()})"
-            )
-        finally:
-            # Clean up process on any exit path (return, exception, timeout)
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-            process.stdout.close()
-
+        yield clean_name
     finally:
-        if command_file.exists():
-            command_file.unlink()
+        command_file.unlink(missing_ok=True)
+
+
+def evaluate_query(query, name, timeout, project_root, model):
+    cmd = ["claude", "-p", query, "--output-format", "stream-json", "--verbose"]
+    if model:
+        cmd.extend(["--model", model])
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+    try:
+        proc = subprocess.run(cmd, check=False, cwd=project_root, env=env, timeout=timeout,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("Claude trigger evaluation timed out") from exc
+    if proc.returncode:
+        raise RuntimeError(f"Claude failed with exit code {proc.returncode}")
+
+    triggered = complete = False
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError) as exc:
+            raise RuntimeError("Malformed Claude event") from exc
+        if not isinstance(event, dict) or complete:
+            raise RuntimeError("Unexpected Claude event")
+        if event.get("type") == "assistant":
+            for block in event.get("message", {}).get("content", []):
+                if block.get("type") != "tool_use":
+                    continue
+                args = block.get("input", {})
+                if block.get("name") == "Skill" and args.get("skill") == name:
+                    triggered = True
+                if block.get("name") == "Read" and Path(args.get("file_path", "")).name == name + ".md":
+                    triggered = True
+        elif event.get("type") == "result":
+            if event.get("is_error") or event.get("subtype") != "success":
+                raise RuntimeError("Claude returned an error result")
+            complete = True
+    if not complete:
+        raise RuntimeError("Claude ended without an evaluation result")
+    return triggered
 
 
 def run_eval(
@@ -206,15 +136,20 @@ def run_eval(
     """Run the full eval set and return results."""
     results = []
 
-    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+    if (not eval_set or runs_per_query < 1 or not 0 < trigger_threshold <= 1
+            or any(not isinstance(r.get("query"), str) or not r["query"].strip()
+                   or type(r.get("should_trigger")) is not bool for r in eval_set)
+            or len({r["query"] for r in eval_set}) != len(eval_set)):
+        raise ValueError("Require unique labeled queries, positive runs and a threshold in (0, 1]")
+    descriptor = command_file_for(project_root, skill_name, description)
+    with descriptor as name, ProcessPoolExecutor(max_workers=num_workers) as executor:
         future_to_info = {}
         for item in eval_set:
             for run_idx in range(runs_per_query):
                 future = executor.submit(
-                    run_single_query,
+                    evaluate_query,
                     item["query"],
-                    skill_name,
-                    description,
+                    name,
                     timeout,
                     str(project_root),
                     model,
@@ -288,7 +223,7 @@ def main():
         print(f"Error: No SKILL.md found at {skill_path}", file=sys.stderr)
         sys.exit(1)
 
-    name, original_description, content = parse_skill_md(skill_path)
+    name, original_description, _ = parse_skill_md(skill_path)
     description = args.description or original_description
     project_root = find_project_root()
 
