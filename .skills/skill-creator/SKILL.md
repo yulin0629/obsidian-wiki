@@ -164,11 +164,15 @@ See `references/schemas.md` for the full schema (including the `assertions` fiel
 
 This section is one continuous sequence — don't stop partway through. Do NOT use `/skill-test` or any other testing skill.
 
-Put results in `<skill-name>-workspace/` as a sibling to the skill directory. Within the workspace, organize results by iteration (`iteration-1/`, `iteration-2/`, etc.) and within that, each test case gets a directory (`eval-0/`, `eval-1/`, etc.). Don't create all of this upfront — just create directories as you go.
+Before executing, put a `benchmark_plan.json` in a fresh `<skill-name>-workspace/iteration-N/`. Use a fresh benchmark ID. Record the model, actual numeric case IDs, ordered configurations (candidate first), and repetitions per case per configuration. This catches an entire missing case or pair.
 
-### Step 1: Spawn all runs (with-skill AND baseline) in the same turn
+```json
+{"benchmark_id": "iteration-id", "model": "model-id", "eval_ids": [0, 1], "configurations": ["with_skill", "without_skill"], "runs_per_configuration": 3}
+```
 
-For each test case, spawn two subagents in the same turn — one with the skill, one without. This is important: don't spawn the with-skill runs first and then come back for baselines later. Launch everything at once so it all finishes around the same time.
+### Step 1: Run paired trials
+
+For each case use fresh sessions with the same prompt, model, tools, input files, limits and scoring rules. Interleave configurations within each repetition. Keep baseline sessions independent of all candidate instructions. Use `eval-<ID>-<name>/<configuration>/run-<K>/` with K starting at 1. Save each attempt separately.
 
 **With-skill run:**
 
@@ -177,13 +181,13 @@ Execute this task:
 - Skill path: <path-to-skill>
 - Task: <eval prompt>
 - Input files: <eval files if any, or "none">
-- Save outputs to: <workspace>/iteration-<N>/eval-<ID>/with_skill/outputs/
+- Save outputs to: <workspace>/iteration-<N>/eval-<ID>-<name>/with_skill/run-<K>/outputs/
 - Outputs to save: <what the user cares about — e.g., "the .docx file", "the final CSV">
 ```
 
 **Baseline run** (same prompt, but the baseline depends on context):
-- **Creating a new skill**: no skill at all. Same prompt, no skill path, save to `without_skill/outputs/`.
-- **Improving an existing skill**: the old version. Before editing, snapshot the skill (`cp -r <skill-path> <workspace>/skill-snapshot/`), then point the baseline subagent at the snapshot. Save to `old_skill/outputs/`.
+- **Creating a new skill**: no skill at all. Same prompt, no skill path, save to `without_skill/run-<K>/outputs/`.
+- **Improving an existing skill**: the old version. Before editing, snapshot the skill (`cp -r <skill-path> <workspace>/skill-snapshot/`), then point the baseline subagent at the snapshot. Save to `old_skill/run-<K>/outputs/`.
 
 Write an `eval_metadata.json` for each test case (assertions can be empty for now). Give each eval a descriptive name based on what it's testing — not just "eval-0". Use this name for the directory too. If this iteration uses new or modified eval prompts, create these files for each new eval directory — don't assume they carry over from previous iterations.
 
@@ -206,17 +210,13 @@ Update the `eval_metadata.json` files and `evals/evals.json` with the assertions
 
 ### Step 3: As runs complete, capture timing data
 
-When each subagent task completes, you receive a notification containing `total_tokens` and `duration_ms`. Save this data immediately to `timing.json` in the run directory:
+Capture the executor's elapsed wall time, including tool use and retries, and its final cumulative usage in `timing.json` beside `grading.json`. Use native run records or the completion notification. Exclude the grader. Do not sum cumulative events or substitute characters for tokens. Include the cache breakdown when measured (see [schemas](references/schemas.md)).
 
 ```json
-{
-  "total_tokens": 84852,
-  "duration_ms": 23332,
-  "total_duration_seconds": 23.3
-}
+{"benchmark_id": "iteration-id", "trial_id": "session-id", "model": "model-id", "total_tokens": 84852, "duration_ms": 23332}
 ```
 
-This is the only opportunity to capture this data — it comes through the task notification and isn't persisted elsewhere. Process each notification as it arrives rather than trying to batch them.
+A wrong answer with complete evidence stays in the comparison. A failed runner, truncated trace or missing measurement makes the comparison incomplete. Preserve the diagnostics and stop before publishing results.
 
 ### Step 4: Grade, aggregate, and launch the viewer
 
@@ -228,8 +228,9 @@ Once all runs are done:
    ```bash
    python -m scripts.aggregate_benchmark <workspace>/iteration-N --skill-name <name>
    ```
-   This produces `benchmark.json` and `benchmark.md` with pass_rate, time, and tokens for each configuration, with mean ± stddev and the delta. If generating benchmark.json manually, see `references/schemas.md` for the exact schema the viewer expects.
-Put each with_skill version before its baseline counterpart.
+   Use the new `benchmark.json` and `benchmark.md` only when the command succeeds. The signed delta for two configurations is the first minus the second. For additional conditions compare the labeled columns.
+
+   For a deletion decision include the original, revised and no-instructions conditions. Also rerun the relevant case with just the disputed passage removed from the revised version. Keep scripts and fixtures identical. Check correctness, material mistakes, wall time, total tokens, cached and uncached input, output and tool calls. Report sample counts, ranges and limits. Equal accuracy alone cannot establish that a passage is dispensable.
 
 3. **Do an analyst pass** — read the benchmark data and surface patterns the aggregate stats might hide. See `agents/analyzer.md` (the "Analyzing Benchmark Results" section) for what to look for — things like assertions that always pass regardless of skill (non-discriminating), high-variance evals (possibly flaky), and time/token tradeoffs.
 

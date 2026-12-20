@@ -101,7 +101,8 @@ Save results to `{outputs_dir}/../grading.json` (sibling to outputs_dir).
 ### Step 8: Read Executor Metrics and Timing
 
 1. If `{outputs_dir}/metrics.json` exists, read it and include in grading output
-2. If `{outputs_dir}/../timing.json` exists, read it and include timing data
+2. Read `{outputs_dir}/../timing.json` if present. Preserve executor timing separately from grading time.
+3. If the rubric defines material violations, record their count in `risk_violations`, including zero when checked and clear.
 
 ## Output Format
 
@@ -195,7 +196,7 @@ Write a JSON file with this structure:
   - **total**: Total expectations evaluated
   - **pass_rate**: Fraction passed (0.0 to 1.0)
 - **execution_metrics**: Copied from executor's metrics.json (if available)
-  - **output_chars**: Total character count of output files (proxy for tokens)
+  - **output_chars**: Total output characters. Keep separate from measured token usage.
   - **transcript_chars**: Character count of transcript
 - **timing**: Wall clock timing from timing.json (if available)
   - **executor_duration_seconds**: Time spent in executor subagent

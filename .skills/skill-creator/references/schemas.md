@@ -198,23 +198,26 @@ Output from the executor agent. Located at `<run-dir>/outputs/metrics.json`.
 
 Wall clock timing for a run. Located at `<run-dir>/timing.json`.
 
-**How to capture:** When a subagent task completes, the task notification includes `total_tokens` and `duration_ms`. Save these immediately — they are not persisted anywhere else and cannot be recovered after the fact.
+Use the executor's final cumulative usage and elapsed wall time. Save a unique trial ID and the actual model. `duration_ms` takes precedence over `total_duration_seconds` (rounded to a tenth of a second in older exports). The executor's `timing.json` takes precedence over the grader's timing block. Without a separate file the block must supply both time and actual total tokens.
 
 ```json
 {
-  "total_tokens": 84852,
+  "benchmark_id": "iteration-id",
+  "trial_id": "session-id",
+  "model": "model-id",
   "duration_ms": 23332,
-  "total_duration_seconds": 23.3,
-  "executor_start": "2026-01-15T10:30:00Z",
-  "executor_end": "2026-01-15T10:32:45Z",
-  "executor_duration_seconds": 165.0,
-  "grader_start": "2026-01-15T10:32:46Z",
-  "grader_end": "2026-01-15T10:33:12Z",
-  "grader_duration_seconds": 26.0
+  "total_tokens": 84852,
+  "input_tokens": 84000,
+  "cached_input_tokens": 80000,
+  "output_tokens": 852
 }
 ```
 
----
+Input includes cached input. Total equals input plus output. When the breakdown is unavailable, omit all three breakdown fields consistently and keep the measured total. Never infer tokens from file size. If the rubric checks serious mistakes, put a non-negative integer `risk_violations` in each grading object. Zero means checked and clear. Omit it if unmeasured.
+
+## benchmark_plan.json
+
+Give each iteration a unique `benchmark_id`. Set the same ID and `model` in the plan and every timing record, with a different `trial_id` for each session. Declare `eval_ids`, ordered `configurations`, and `runs_per_configuration` before the first trial. Use `eval-<id>-<name>/<configuration>/run-<number>/` with consecutive repeats from 1. A single trial may use `<configuration>/` directly. Keep `eval_metadata.json` at case level. Legacy runs without a plan can only be checked against observed cases and repetitions.
 
 ## benchmark.json
 
@@ -290,16 +293,16 @@ Output from Benchmark mode. Located at `benchmarks/<timestamp>/benchmark.json`.
   - `skill_name`: Name of the skill
   - `timestamp`: When the benchmark was run
   - `evals_run`: List of eval names or IDs
-  - `runs_per_configuration`: Number of runs per config (e.g. 3)
+  - `runs_per_configuration`: Trials per case per configuration
 - `runs[]`: Individual run results
   - `eval_id`: Numeric eval identifier
   - `eval_name`: Human-readable eval name (used as section header in the viewer)
-  - `configuration`: Must be `"with_skill"` or `"without_skill"` (the viewer uses this exact string for grouping and color coding)
+  - `configuration`: Condition name from the plan, for example `with_skill`, `without_skill`, `old_skill` or `removed_section`
   - `run_number`: Integer run number (1, 2, 3...)
   - `result`: Nested object with `pass_rate`, `passed`, `total`, `time_seconds`, `tokens`, `errors`
 - `run_summary`: Statistical aggregates per configuration
   - `with_skill` / `without_skill`: Each contains `pass_rate`, `time_seconds`, `tokens` objects with `mean` and `stddev` fields
-  - `delta`: Difference strings like `"+0.50"`, `"+13.0"`, `"+1700"`
+  - `delta`: For exactly two conditions, the first minus the second, with difference strings like `"+0.50"`, `"+13.0"`, `"+1700"`
 - `notes`: Freeform observations from the analyzer
 
 **Important:** The viewer reads these field names exactly. Using `config` instead of `configuration`, or putting `pass_rate` at the top level of a run instead of nested under `result`, will cause the viewer to show empty/zero values. Always reference this schema when generating benchmark.json manually.

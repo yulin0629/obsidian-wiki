@@ -1,400 +1,276 @@
 #!/usr/bin/env python3
-"""
-Aggregate individual run results into benchmark summary statistics.
+"""Summarize paired skill trials. Run python -m scripts.aggregate_benchmark DIR.
 
-Reads grading.json files from run directories and produces:
-- run_summary with mean, stddev, min, max for each metric
-- delta between with_skill and without_skill configurations
-
-Usage:
-    python aggregate_benchmark.py <benchmark_dir>
-
-Example:
-    python aggregate_benchmark.py benchmarks/2026-01-15T10-30-00/
-
-The script supports two directory layouts:
-
-    Workspace layout (from skill-creator iterations):
-    <benchmark_dir>/
-    └── eval-N/
-        ├── with_skill/
-        │   ├── run-1/grading.json
-        │   └── run-2/grading.json
-        └── without_skill/
-            ├── run-1/grading.json
-            └── run-2/grading.json
-
-    Legacy layout (with runs/ subdirectory):
-    <benchmark_dir>/
-    └── runs/
-        └── eval-N/
-            ├── with_skill/
-            │   └── run-1/grading.json
-            └── without_skill/
-                └── run-1/grading.json
+Accept [runs/]eval-N/config/[run-K/] with grading.json and timing.json.
+A benchmark_plan.json at the root also detects whole missing pairs or cases.
 """
 
 import argparse
 import json
 import math
-import sys
+import re
+import statistics
 from datetime import datetime, timezone
 from pathlib import Path
 
+METRICS = {
+    "pass_rate": "Pass rate", "time_seconds": "Wall time (s)", "tokens": "Total tokens",
+    "input_tokens": "Input (incl. cache)", "cached_input_tokens": "Cached input",
+    "uncached_input_tokens": "Uncached input", "output_tokens": "Output tokens",
+    "tool_calls": "Tool calls", "risk_violations": "Risk violations",
+}
 
-def calculate_stats(values: list[float]) -> dict:
-    """Calculate mean, stddev, min, max for a list of values."""
-    if not values:
-        return {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0}
 
-    n = len(values)
-    mean = sum(values) / n
-
-    if n > 1:
-        variance = sum((x - mean) ** 2 for x in values) / (n - 1)
-        stddev = math.sqrt(variance)
-    else:
-        stddev = 0.0
-
+def calculate_stats(values):
     return {
-        "mean": round(mean, 4),
-        "stddev": round(stddev, 4),
-        "min": round(min(values), 4),
-        "max": round(max(values), 4)
+        "mean": round(statistics.mean(values), 4),
+        "stddev": round(statistics.stdev(values), 4) if len(values) > 1 else 0,
+        "median": statistics.median(values), "min": min(values), "max": max(values),
     }
 
 
-def load_run_results(benchmark_dir: Path) -> dict:
-    """
-    Load all run results from a benchmark directory.
-
-    Returns dict keyed by config name (e.g. "with_skill"/"without_skill",
-    or "new_skill"/"old_skill"), each containing a list of run results.
-    """
-    # Support both layouts: eval dirs directly under benchmark_dir, or under runs/
-    runs_dir = benchmark_dir / "runs"
-    if runs_dir.exists():
-        search_dir = runs_dir
-    elif list(benchmark_dir.glob("eval-*")):
-        search_dir = benchmark_dir
-    else:
-        print(f"No eval directories found in {benchmark_dir} or {benchmark_dir / 'runs'}")
-        return {}
-
-    results: dict[str, list] = {}
-
-    for eval_idx, eval_dir in enumerate(sorted(search_dir.glob("eval-*"))):
-        metadata_path = eval_dir / "eval_metadata.json"
-        if metadata_path.exists():
-            try:
-                with open(metadata_path) as mf:
-                    eval_id = json.load(mf).get("eval_id", eval_idx)
-            except (json.JSONDecodeError, OSError):
-                eval_id = eval_idx
-        else:
-            try:
-                eval_id = int(eval_dir.name.split("-")[1])
-            except ValueError:
-                eval_id = eval_idx
-
-        # Discover config directories dynamically rather than hardcoding names
-        for config_dir in sorted(eval_dir.iterdir()):
-            if not config_dir.is_dir():
-                continue
-            # Skip non-config directories (inputs, outputs, etc.)
-            if not list(config_dir.glob("run-*")):
-                continue
-            config = config_dir.name
-            if config not in results:
-                results[config] = []
-
-            for run_dir in sorted(config_dir.glob("run-*")):
-                run_number = int(run_dir.name.split("-")[1])
-                grading_file = run_dir / "grading.json"
-
-                if not grading_file.exists():
-                    print(f"Warning: grading.json not found in {run_dir}")
-                    continue
-
-                try:
-                    with open(grading_file) as f:
-                        grading = json.load(f)
-                except json.JSONDecodeError as e:
-                    print(f"Warning: Invalid JSON in {grading_file}: {e}")
-                    continue
-
-                # Extract metrics
-                result = {
-                    "eval_id": eval_id,
-                    "run_number": run_number,
-                    "pass_rate": grading.get("summary", {}).get("pass_rate", 0.0),
-                    "passed": grading.get("summary", {}).get("passed", 0),
-                    "failed": grading.get("summary", {}).get("failed", 0),
-                    "total": grading.get("summary", {}).get("total", 0),
-                }
-
-                # Extract timing — check grading.json first, then sibling timing.json
-                timing = grading.get("timing", {})
-                result["time_seconds"] = timing.get("total_duration_seconds", 0.0)
-                timing_file = run_dir / "timing.json"
-                if result["time_seconds"] == 0.0 and timing_file.exists():
-                    try:
-                        with open(timing_file) as tf:
-                            timing_data = json.load(tf)
-                        result["time_seconds"] = timing_data.get("total_duration_seconds", 0.0)
-                        result["tokens"] = timing_data.get("total_tokens", 0)
-                    except json.JSONDecodeError:
-                        pass
-
-                # Extract metrics if available
-                metrics = grading.get("execution_metrics", {})
-                result["tool_calls"] = metrics.get("total_tool_calls", 0)
-                if not result.get("tokens"):
-                    result["tokens"] = metrics.get("output_chars", 0)
-                result["errors"] = metrics.get("errors_encountered", 0)
-
-                # Extract expectations — viewer requires fields: text, passed, evidence
-                raw_expectations = grading.get("expectations", [])
-                for exp in raw_expectations:
-                    if "text" not in exp or "passed" not in exp:
-                        print(f"Warning: expectation in {grading_file} missing required fields (text, passed, evidence): {exp}")
-                result["expectations"] = raw_expectations
-
-                # Extract notes from user_notes_summary
-                notes_summary = grading.get("user_notes_summary", {})
-                notes = []
-                notes.extend(notes_summary.get("uncertainties", []))
-                notes.extend(notes_summary.get("needs_review", []))
-                notes.extend(notes_summary.get("workarounds", []))
-                result["notes"] = notes
-
-                results[config].append(result)
-
-    return results
+def read_object(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected an object in {path}")
+    return data
 
 
-def aggregate_results(results: dict) -> dict:
-    """
-    Aggregate run results into summary statistics.
+def count(value, name):
+    if type(value) is not int:
+        raise TypeError(f"Expected integer {name}")
+    if value < 0:
+        raise ValueError(f"Negative {name}")
+    return value
 
-    Returns run_summary with stats for each configuration and delta.
-    """
-    run_summary = {}
-    configs = list(results.keys())
 
-    for config in configs:
-        runs = results.get(config, [])
+def numeric(value):
+    return type(value) in (int, float) and math.isfinite(value)
 
-        if not runs:
-            run_summary[config] = {
-                "pass_rate": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "time_seconds": {"mean": 0.0, "stddev": 0.0, "min": 0.0, "max": 0.0},
-                "tokens": {"mean": 0, "stddev": 0, "min": 0, "max": 0}
-            }
+
+def load_trial(directory):
+    grade = read_object(directory / "grading.json")
+    # The grader's duration may include evaluation overhead. Never use character
+    # counts to replace measured tokens, even for legacy results.
+    path = directory / "timing.json"
+    timing = read_object(path) if path.exists() else grade.get("timing", {})
+    if any(obj.get("status", "ok") not in ("ok", "completed", "success") or obj.get("is_error")
+           for obj in (timing, grade)):
+        raise ValueError("Incomplete execution or grading")
+    seconds = timing.get("total_duration_seconds")
+    if "duration_ms" in timing:
+        ms = timing["duration_ms"]
+        if not numeric(ms) or ms <= 0:
+            raise ValueError("Invalid duration_ms")
+        if seconds is not None and (not numeric(seconds) or abs(ms / 1000 - seconds) > 0.051):
+            raise ValueError("Conflicting elapsed times")
+        seconds = ms / 1000
+    if not numeric(seconds) or seconds <= 0:
+        raise ValueError("Missing or invalid elapsed time")
+    total = count(timing.get("total_tokens"), "total_tokens")
+    if not total:
+        raise ValueError("Empty token usage")
+    summary = grade["summary"]
+    rate = summary["pass_rate"]
+    if not numeric(rate) or not 0 <= rate <= 1:
+        raise ValueError("Invalid pass_rate")
+    result = {"pass_rate": rate, "time_seconds": seconds, "tokens": total}
+    fields = ("passed", "failed", "total")
+    if any(k in summary for k in fields):
+        passed, failed, n = (count(summary.get(k), k) for k in fields)
+        if not n or passed + failed != n or abs(rate - passed / n) > 0.005001:
+            raise ValueError("Inconsistent grades")
+        result.update(passed=passed, failed=failed, total=n, pass_rate=passed / n)
+    expectations = grade.get("expectations", [])
+    if not isinstance(expectations, list) or any(
+        not isinstance(e, dict) or not e.get("text") or type(e.get("passed")) is not bool
+        or not e.get("evidence") for e in expectations
+    ):
+        raise ValueError("Incomplete expectations")
+    if expectations:
+        passed = sum(e["passed"] for e in expectations)
+        if (len(expectations) != result.get("total", len(expectations))
+                or passed != result.get("passed", passed)
+                or abs(result["pass_rate"] - passed / len(expectations)) > 0.005001):
+            raise ValueError("Expectations disagree with summary")
+
+    parts = ("input_tokens", "cached_input_tokens", "output_tokens")
+    if any(key in timing for key in parts):
+        inp, cached, out = (count(timing.get(k), k) for k in parts)
+        if inp + out != total or cached > inp:
+            raise ValueError("Inconsistent token breakdown")
+        result.update(input_tokens=inp, cached_input_tokens=cached,
+                      uncached_input_tokens=inp - cached, output_tokens=out)
+    metrics = grade.get("execution_metrics", {})
+    for src, key in [("total_tool_calls", "tool_calls"), ("errors_encountered", "errors")]:
+        if src in metrics:
+            result[key] = count(metrics[src], src)
+    if "risk_violations" in grade:
+        result["risk_violations"] = count(grade["risk_violations"], "risk_violations")
+
+    notes = grade.get("user_notes_summary", {})
+    return {
+        "result": result, "expectations": expectations,
+        "notes": [note for k in ("uncertainties", "needs_review", "workarounds")
+                  for note in notes.get(k, [])],
+        "model": timing.get("model"), "trial_id": timing.get("trial_id"),
+        "benchmark_id": timing.get("benchmark_id"),
+    }
+
+
+def load_run_results(root):
+    search = root / "runs" if (root / "runs").is_dir() else root
+    if search != root and any(root.glob("eval-*")):
+        raise ValueError("Ambiguous workspace and runs/ layouts")
+    runs, cases = [], set()
+    for case in sorted(search.glob("eval-*")):
+        if not case.is_dir():
             continue
+        meta_path = case / "eval_metadata.json"
+        meta = read_object(meta_path) if meta_path.exists() else {}
+        match = re.match(r"eval-(\d+)(?:-|$)", case.name)
+        case_id = meta.get("eval_id", int(match[1]) if match else None)
+        count(case_id, f"eval_id for {case.name}")
+        if case_id in cases:
+            raise ValueError(f"Repeated eval_id {case_id}")
+        cases.add(case_id)
+        for config in sorted(case.iterdir()):
+            if not config.is_dir() or config.name in ("inputs", "outputs") or config.name.startswith("."):
+                continue
+            if config.name in ("delta", "__proto__", "constructor"):
+                raise ValueError(f"Reserved configuration name {config.name}")
+            trials = sorted(config.glob("run-*"))
+            if trials and any((config / f).exists() for f in ("timing.json", "grading.json", "outputs")):
+                raise ValueError(f"Mixed repeated and single trials in {config}")
+            for path in trials or [config]:
+                if path == config:
+                    number = 1
+                elif re.fullmatch(r"run-[1-9]\d*", path.name):
+                    number = int(path.name[4:])
+                else:
+                    raise ValueError(f"Invalid run directory {path}")
+                try:
+                    trial = load_trial(path)
+                except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+                    raise ValueError(f"{path}: {exc}") from exc
+                runs.append(dict(trial, eval_id=case_id, eval_name=meta.get("eval_name"),
+                                 configuration=config.name, run_number=number))
 
-        pass_rates = [r["pass_rate"] for r in runs]
-        times = [r["time_seconds"] for r in runs]
-        tokens = [r.get("tokens", 0) for r in runs]
-
-        run_summary[config] = {
-            "pass_rate": calculate_stats(pass_rates),
-            "time_seconds": calculate_stats(times),
-            "tokens": calculate_stats(tokens)
-        }
-
-    # Calculate delta between the first two configs (if two exist)
-    if len(configs) >= 2:
-        primary = run_summary.get(configs[0], {})
-        baseline = run_summary.get(configs[1], {})
-    else:
-        primary = run_summary.get(configs[0], {}) if configs else {}
-        baseline = {}
-
-    delta_pass_rate = primary.get("pass_rate", {}).get("mean", 0) - baseline.get("pass_rate", {}).get("mean", 0)
-    delta_time = primary.get("time_seconds", {}).get("mean", 0) - baseline.get("time_seconds", {}).get("mean", 0)
-    delta_tokens = primary.get("tokens", {}).get("mean", 0) - baseline.get("tokens", {}).get("mean", 0)
-
-    run_summary["delta"] = {
-        "pass_rate": f"{delta_pass_rate:+.2f}",
-        "time_seconds": f"{delta_time:+.1f}",
-        "tokens": f"{delta_tokens:+.0f}"
-    }
-
-    return run_summary
+    configs = sorted({r["configuration"] for r in runs},
+                     key=lambda k: (k not in ("with_skill", "new_skill"), k))
+    if not cases or len(configs) < 2:
+        raise ValueError("Need at least one case and two configurations")
+    repeats = max(r["run_number"] for r in runs)
+    plan_path = root / "benchmark_plan.json"
+    if plan_path.exists():
+        plan = read_object(plan_path)
+        if (sorted(plan["eval_ids"]) != sorted(cases)
+                or sorted(plan["configurations"]) != sorted(configs)
+                or count(plan["runs_per_configuration"], "repeats") != repeats):
+            raise ValueError("Observed cases, configurations or repeats differ from the plan")
+        configs = plan["configurations"]
+        for key in ("benchmark_id", "model"):
+            if key in plan and (not plan[key] or any(r[key] != plan[key] for r in runs)):
+                raise ValueError(f"Unexpected or missing {key}")
+        if "benchmark_id" in plan and any(not r["trial_id"] for r in runs):
+            raise ValueError("A named benchmark needs a unique trial_id per trial")
+    if len(runs) != len(cases) * len(configs) * repeats:
+        raise ValueError("Incomplete comparison. Check each case, configuration and repetition")
+    if len({r["model"] for r in runs}) != 1:
+        raise ValueError("Mixed or incomplete model identities")
+    if len({r["benchmark_id"] for r in runs}) != 1:
+        raise ValueError("Mixed or incomplete benchmark identities")
+    ids = [r["trial_id"] for r in runs]
+    if any(i is not None for i in ids) and (not all(ids) or len(set(ids)) != len(ids)):
+        raise ValueError("Duplicate or missing trial_id")
+    for key in METRICS:
+        if len({key in r["result"] for r in runs}) != 1:
+            raise ValueError(f"Incomplete {key} across trials")
+    return runs, configs, repeats
 
 
 def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: str = "") -> dict:
-    """
-    Generate complete benchmark.json from run results.
-    """
-    results = load_run_results(benchmark_dir)
-    run_summary = aggregate_results(results)
-
-    # Build runs array for benchmark.json
-    runs = []
-    for config in results:
-        for result in results[config]:
-            runs.append({
-                "eval_id": result["eval_id"],
-                "configuration": config,
-                "run_number": result["run_number"],
-                "result": {
-                    "pass_rate": result["pass_rate"],
-                    "passed": result["passed"],
-                    "failed": result["failed"],
-                    "total": result["total"],
-                    "time_seconds": result["time_seconds"],
-                    "tokens": result.get("tokens", 0),
-                    "tool_calls": result.get("tool_calls", 0),
-                    "errors": result.get("errors", 0)
-                },
-                "expectations": result["expectations"],
-                "notes": result["notes"]
-            })
-
-    # Determine eval IDs from results
-    eval_ids = sorted(set(
-        r["eval_id"]
-        for config in results.values()
-        for r in config
-    ))
-
-    benchmark = {
+    runs, configs, repeats = load_run_results(benchmark_dir)
+    summary = {}
+    for config in configs:
+        rows = [r["result"] for r in runs if r["configuration"] == config]
+        summary[config] = {k: calculate_stats([r[k] for r in rows]) for k in METRICS if k in rows[0]}
+    # The legacy delta has no baseline name. It is meaningful only with two arms.
+    if len(configs) == 2:
+        a, b = (summary[c] for c in configs)
+        summary["delta"] = {k: f"{a[k]['mean'] - b[k]['mean']:+.4f}" for k in a}
+    notes = []
+    if not (benchmark_dir / "benchmark_plan.json").exists():
+        notes.append("No predeclared plan. Only observed cases and repeats could be checked.")
+    if "cached_input_tokens" not in runs[0]["result"]:
+        notes.append("Cache breakdown unavailable. Total tokens alone cannot establish monetary savings.")
+    if "risk_violations" not in runs[0]["result"]:
+        notes.append("Risk was not scored.")
+    if not runs[0]["model"]:
+        notes.append("Model identity was not recorded.")
+    if not runs[0]["benchmark_id"] or not runs[0]["trial_id"]:
+        notes.append("Legacy records lack batch or trial IDs. Reuse across batches cannot be excluded.")
+    if any(r["result"].get("risk_violations") for r in runs):
+        notes.append("Risk violations recorded. Review individual trials before accepting a change.")
+    return {
         "metadata": {
-            "skill_name": skill_name or "<skill-name>",
-            "skill_path": skill_path or "<path/to/skill>",
-            "executor_model": "<model-name>",
-            "analyzer_model": "<model-name>",
+            "skill_name": skill_name, "skill_path": skill_path,
+            "benchmark_id": runs[0]["benchmark_id"],
+            "executor_model": runs[0]["model"], "analyzer_model": None,
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "evals_run": eval_ids,
-            "runs_per_configuration": 3
+            "evals_run": sorted({r["eval_id"] for r in runs}),
+            "runs_per_configuration": repeats, "configurations": configs,
         },
-        "runs": runs,
-        "run_summary": run_summary,
-        "notes": []  # To be filled by analyzer
+        "runs": runs, "run_summary": summary, "notes": notes,
     }
-
-    return benchmark
 
 
 def generate_markdown(benchmark: dict) -> str:
-    """Generate human-readable benchmark.md from benchmark data."""
-    metadata = benchmark["metadata"]
-    run_summary = benchmark["run_summary"]
-
-    # Determine config names (excluding "delta")
-    configs = [k for k in run_summary if k != "delta"]
-    config_a = configs[0] if len(configs) >= 1 else "config_a"
-    config_b = configs[1] if len(configs) >= 2 else "config_b"
-    label_a = config_a.replace("_", " ").title()
-    label_b = config_b.replace("_", " ").title()
-
+    meta = benchmark["metadata"]
+    summary = benchmark["run_summary"]
+    configs = meta["configurations"]
+    title = [c.replace("_", " ").title().replace("|", "\\|") for c in configs]
+    delta = summary.get("delta")
+    columns = ["Metric", *title] + (["First minus second"] if delta else [])
     lines = [
-        f"# Skill Benchmark: {metadata['skill_name']}",
-        "",
-        f"**Model**: {metadata['executor_model']}",
-        f"**Date**: {metadata['timestamp']}",
-        f"**Evals**: {', '.join(map(str, metadata['evals_run']))} ({metadata['runs_per_configuration']} runs each per configuration)",
-        "",
-        "## Summary",
-        "",
-        f"| Metric | {label_a} | {label_b} | Delta |",
-        "|--------|------------|---------------|-------|",
+        f"# Skill Benchmark — {meta['skill_name']}",
+        "", f"Model {meta['executor_model'] or 'unrecorded'} · {meta['timestamp']}",
+        f"Cases: {len(meta['evals_run'])}. Trials per case per configuration: {meta['runs_per_configuration']}.",
+        "", "Mean ± sample standard deviation (min–max). Pass rates are fractions.", "",
+        "| " + " | ".join(columns) + " |", "|" + "---|" * len(columns),
     ]
-
-    a_summary = run_summary.get(config_a, {})
-    b_summary = run_summary.get(config_b, {})
-    delta = run_summary.get("delta", {})
-
-    # Format pass rate
-    a_pr = a_summary.get("pass_rate", {})
-    b_pr = b_summary.get("pass_rate", {})
-    lines.append(f"| Pass Rate | {a_pr.get('mean', 0)*100:.0f}% ± {a_pr.get('stddev', 0)*100:.0f}% | {b_pr.get('mean', 0)*100:.0f}% ± {b_pr.get('stddev', 0)*100:.0f}% | {delta.get('pass_rate', '—')} |")
-
-    # Format time
-    a_time = a_summary.get("time_seconds", {})
-    b_time = b_summary.get("time_seconds", {})
-    lines.append(f"| Time | {a_time.get('mean', 0):.1f}s ± {a_time.get('stddev', 0):.1f}s | {b_time.get('mean', 0):.1f}s ± {b_time.get('stddev', 0):.1f}s | {delta.get('time_seconds', '—')}s |")
-
-    # Format tokens
-    a_tokens = a_summary.get("tokens", {})
-    b_tokens = b_summary.get("tokens", {})
-    lines.append(f"| Tokens | {a_tokens.get('mean', 0):.0f} ± {a_tokens.get('stddev', 0):.0f} | {b_tokens.get('mean', 0):.0f} ± {b_tokens.get('stddev', 0):.0f} | {delta.get('tokens', '—')} |")
-
-    # Notes section
-    if benchmark.get("notes"):
-        lines.extend([
-            "",
-            "## Notes",
-            ""
-        ])
-        for note in benchmark["notes"]:
-            lines.append(f"- {note}")
-
-    return "\n".join(lines)
+    for key, label in METRICS.items():
+        if key not in summary[configs[0]]:
+            continue
+        cells = [label]
+        for config in configs:
+            s = summary[config][key]
+            cells.append(f"{s['mean']} ± {s['stddev']} ({s['min']}–{s['max']})")
+        if delta:
+            cells.append(delta[key])
+        lines.append("| " + " | ".join(cells) + " |")
+    if benchmark["notes"]:
+        lines.extend(["", "## Notes", "", *("- " + n for n in benchmark["notes"])])
+    return "\n".join(lines) + "\n"
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Aggregate benchmark run results into summary statistics"
-    )
-    parser.add_argument(
-        "benchmark_dir",
-        type=Path,
-        help="Path to the benchmark directory"
-    )
-    parser.add_argument(
-        "--skill-name",
-        default="",
-        help="Name of the skill being benchmarked"
-    )
-    parser.add_argument(
-        "--skill-path",
-        default="",
-        help="Path to the skill being benchmarked"
-    )
-    parser.add_argument(
-        "--output", "-o",
-        type=Path,
-        help="Output path for benchmark.json (default: <benchmark_dir>/benchmark.json)"
-    )
-
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("benchmark_dir", type=Path)
+    parser.add_argument("--skill-name", default="")
+    parser.add_argument("--skill-path", default="")
+    parser.add_argument("--output", "-o", type=Path, help="Output path for benchmark.json")
     args = parser.parse_args()
-
-    if not args.benchmark_dir.exists():
-        print(f"Directory not found: {args.benchmark_dir}")
-        sys.exit(1)
-
-    # Generate benchmark
-    benchmark = generate_benchmark(args.benchmark_dir, args.skill_name, args.skill_path)
-
-    # Determine output paths
-    output_json = args.output or (args.benchmark_dir / "benchmark.json")
-    output_md = output_json.with_suffix(".md")
-
-    # Write benchmark.json
-    with open(output_json, "w") as f:
-        json.dump(benchmark, f, indent=2)
-    print(f"Generated: {output_json}")
-
-    # Write benchmark.md
-    markdown = generate_markdown(benchmark)
-    with open(output_md, "w") as f:
-        f.write(markdown)
-    print(f"Generated: {output_md}")
-
-    # Print summary
-    run_summary = benchmark["run_summary"]
-    configs = [k for k in run_summary if k != "delta"]
-    delta = run_summary.get("delta", {})
-
-    print(f"\nSummary:")
-    for config in configs:
-        pr = run_summary[config]["pass_rate"]["mean"]
-        label = config.replace("_", " ").title()
-        print(f"  {label}: {pr*100:.1f}% pass rate")
-    print(f"  Delta:         {delta.get('pass_rate', '—')}")
+    output = args.output or args.benchmark_dir / "benchmark.json"
+    try:
+        benchmark = generate_benchmark(args.benchmark_dir, args.skill_name, args.skill_path)
+        markdown = generate_markdown(benchmark)
+    except (ValueError, OSError, TypeError, AttributeError, KeyError, OverflowError) as exc:
+        parser.error(f"Incomplete benchmark: {exc}. No report updated.")
+    serialized = json.dumps(benchmark, indent=2, allow_nan=False) + "\n"
+    output.with_suffix(".md").write_text(markdown, encoding="utf-8")
+    output.write_text(serialized, encoding="utf-8")
+    print(f"Generated {output} and {output.with_suffix('.md')}")
 
 
 if __name__ == "__main__":
