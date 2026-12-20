@@ -32,6 +32,10 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILLS_DIR="$SCRIPT_DIR/.skills"
+SKILL_DIRS=()
+for manifest in "$SKILLS_DIR"/*/SKILL.md; do
+  [ -f "$manifest" ] && SKILL_DIRS+=("${manifest%/SKILL.md}")
+done
 
 # install_skills <target_dir> <label> [relative|absolute] [skill-subset...]
 # "relative" requires target_dir under $SCRIPT_DIR and emits ../-prefixed
@@ -65,7 +69,7 @@ install_skills() {
   fi
 
   mkdir -p "$target_dir"
-  for skill in "$SKILLS_DIR"/*/; do
+  for skill in "${SKILL_DIRS[@]}"; do
     local skill_name link_path link_target
     skill_name="$(basename "$skill")"
     if [ ${#subset[@]} -gt 0 ]; then
@@ -296,7 +300,7 @@ SYNC_SCRIPT
 fi
 
 # ── Step 5: Summary ──────────────────────────────────────────
-SKILL_COUNT=$(echo "$SKILLS_DIR"/*/  | tr ' ' '\n' | grep -c /)
+SKILL_COUNT=${#SKILL_DIRS[@]}
 
 echo ""
 echo "───────────────────────────────────────────────────"

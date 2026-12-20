@@ -62,7 +62,7 @@ def bootstrap_dir() -> Path | None:
 
 
 def list_skills() -> list[str]:
-    return sorted(p.name for p in skills_dir().iterdir() if p.is_dir())
+    return sorted(p.parent.name for p in skills_dir().glob("*/SKILL.md") if p.is_file())
 
 
 # ── Skill installation ───────────────────────────────────────────────────────
@@ -78,8 +78,8 @@ def install_skills(
     src_root = skills_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     installed = 0
-    for skill in sorted(p for p in src_root.iterdir() if p.is_dir()):
-        name = skill.name
+    for name in list_skills():
+        skill = src_root / name
         if subset is not None and name not in subset:
             continue
         link_path = target_dir / name
