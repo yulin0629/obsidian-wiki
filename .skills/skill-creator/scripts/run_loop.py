@@ -6,6 +6,8 @@ and returning the best description found. Supports train/test split to prevent
 overfitting.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import random
@@ -17,31 +19,44 @@ from pathlib import Path
 
 from scripts.generate_report import generate_html
 from scripts.improve_description import improve_description
-from scripts.run_eval import find_project_root, run_eval
-from scripts.utils import parse_skill_md
+from scripts.run_eval import run_eval, validate_queries
+from scripts.trial_plan import register
+from scripts.utils import normalize, parse_skill_md
 
 
 def split_eval_set(eval_set: list[dict], holdout: float, seed: int = 42) -> tuple[list[dict], list[dict]]:
-    """Split eval set into train and test sets, stratified by should_trigger."""
-    random.seed(seed)
-
-    # Separate by should_trigger
-    trigger = [e for e in eval_set if e["should_trigger"]]
-    no_trigger = [e for e in eval_set if not e["should_trigger"]]
-
-    # Shuffle each group
-    random.shuffle(trigger)
-    random.shuffle(no_trigger)
-
-    # Calculate split points
-    n_trigger_test = max(1, int(len(trigger) * holdout))
-    n_no_trigger_test = max(1, int(len(no_trigger) * holdout))
-
-    # Split
-    test_set = trigger[:n_trigger_test] + no_trigger[:n_no_trigger_test]
-    train_set = trigger[n_trigger_test:] + no_trigger[n_no_trigger_test:]
-
-    return train_set, test_set
+    """Keep paraphrases in one partition and both labels in each partition."""
+    validate_queries(eval_set)
+    if not 0 <= holdout < 1:
+        raise ValueError("holdout must be in [0, 1)")
+    if not holdout:
+        return eval_set, []
+    groups = {}
+    for item in eval_set:
+        group = item.get("group", item["query"])
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("Use a nonempty scenario group")
+        groups.setdefault(normalize(group), []).append(item)
+    rng = random.Random(seed)
+    # Mixed groups contain both trigger and near-miss phrasings.
+    partitions = {}
+    for items in groups.values():
+        labels = frozenset(item["should_trigger"] for item in items)
+        partitions.setdefault(labels, []).append(items)
+    train, test = [], []
+    for bucket in partitions.values():
+        rng.shuffle(bucket)
+        n = max(1, int(len(bucket) * holdout)) if len(bucket) > 1 else 0
+        for i, items in enumerate(bucket):
+            (test if i < n else train).extend(items)
+    if len(partitions.get(frozenset({True, False}), [])) == 1:
+        mixed = partitions[frozenset({True, False})][0]
+        if {q["should_trigger"] for q in test} != {True, False}:
+            test.extend(mixed)
+            train = [q for q in train if q not in mixed]
+    if any({q["should_trigger"] for q in rows} != {True, False} for rows in (train, test)):
+        raise ValueError("Need independent trigger and non-trigger groups in training and held-out sets")
+    return train, test
 
 
 def run_loop(
@@ -59,185 +74,63 @@ def run_loop(
     live_report_path: Path | None = None,
     log_dir: Path | None = None,
 ) -> dict:
-    """Run the eval + improvement loop."""
-    project_root = find_project_root()
-    name, original_description, content = parse_skill_md(skill_path)
-    current_description = description_override or original_description
-
-    # Split into train/test if holdout > 0
-    if holdout > 0:
-        train_set, test_set = split_eval_set(eval_set, holdout)
-        if verbose:
-            print(f"Split: {len(train_set)} train, {len(test_set)} test (holdout={holdout})", file=sys.stderr)
-    else:
-        train_set = eval_set
-        test_set = []
-
+    """Select on training data, then measure the frozen winner once."""
+    if (max_iterations < 1 or num_workers < 1 or timeout <= 0 or runs_per_query < 1
+            or not 0 < trigger_threshold <= 1):
+        raise ValueError("Check iteration, worker, timeout, run and threshold bounds before reserving queries")
+    train, test = split_eval_set(eval_set, holdout)
+    name, original, content = parse_skill_md(skill_path)
+    description = description_override or original
     history = []
-    exit_reason = "unknown"
+    register(train, "development", name)
+    exposure = register(test, "holdout", name) if test else None
 
+    def evaluate(items, candidate):
+        output = run_eval(eval_set=items, skill_name=name, description=candidate,
+                          num_workers=num_workers, timeout=timeout, project_root=Path.cwd(),
+                          runs_per_query=runs_per_query, trigger_threshold=trigger_threshold, model=model)
+        if (not items or output["summary"]["total"] != len(items)
+                or sorted(r["query"] for r in output["results"]) != sorted(q["query"] for q in items)):
+            raise RuntimeError("Incomplete evaluation split")
+        return output
+
+    report = {"original_description": original, "holdout": holdout, "train_size": len(train),
+              "test_size": len(test), "history": history, "selection": "train"}
     for iteration in range(1, max_iterations + 1):
+        results = evaluate(train, description)
+        scores = results["summary"]
         if verbose:
-            print(f"\n{'='*60}", file=sys.stderr)
-            print(f"Iteration {iteration}/{max_iterations}", file=sys.stderr)
-            print(f"Description: {current_description}", file=sys.stderr)
-            print(f"{'='*60}", file=sys.stderr)
-
-        # Evaluate train + test together in one batch for parallelism
-        all_queries = train_set + test_set
-        t0 = time.time()
-        all_results = run_eval(
-            eval_set=all_queries,
-            skill_name=name,
-            description=current_description,
-            num_workers=num_workers,
-            timeout=timeout,
-            project_root=project_root,
-            runs_per_query=runs_per_query,
-            trigger_threshold=trigger_threshold,
-            model=model,
-        )
-        eval_elapsed = time.time() - t0
-
-        # Split results back into train/test by matching queries
-        train_queries_set = {q["query"] for q in train_set}
-        train_result_list = [r for r in all_results["results"] if r["query"] in train_queries_set]
-        test_result_list = [r for r in all_results["results"] if r["query"] not in train_queries_set]
-
-        train_passed = sum(1 for r in train_result_list if r["pass"])
-        train_total = len(train_result_list)
-        train_summary = {"passed": train_passed, "failed": train_total - train_passed, "total": train_total}
-        train_results = {"results": train_result_list, "summary": train_summary}
-
-        if test_set:
-            test_passed = sum(1 for r in test_result_list if r["pass"])
-            test_total = len(test_result_list)
-            test_summary = {"passed": test_passed, "failed": test_total - test_passed, "total": test_total}
-            test_results = {"results": test_result_list, "summary": test_summary}
-        else:
-            test_results = None
-            test_summary = None
-
+            print(f"Iteration {iteration} training {scores['passed']}/{scores['total']}", file=sys.stderr)
         history.append({
-            "iteration": iteration,
-            "description": current_description,
-            "train_passed": train_summary["passed"],
-            "train_failed": train_summary["failed"],
-            "train_total": train_summary["total"],
-            "train_results": train_results["results"],
-            "test_passed": test_summary["passed"] if test_summary else None,
-            "test_failed": test_summary["failed"] if test_summary else None,
-            "test_total": test_summary["total"] if test_summary else None,
-            "test_results": test_results["results"] if test_results else None,
-            # For backward compat with report generator
-            "passed": train_summary["passed"],
-            "failed": train_summary["failed"],
-            "total": train_summary["total"],
-            "results": train_results["results"],
+            "iteration": iteration, "description": description, "train_results": results["results"],
+            "train_passed": scores["passed"], "train_failed": scores["failed"], "train_total": scores["total"],
+            "results": results["results"], **scores,
         })
-
-        # Write live report if path provided
         if live_report_path:
-            partial_output = {
-                "original_description": original_description,
-                "best_description": current_description,
-                "best_score": "in progress",
-                "iterations_run": len(history),
-                "holdout": holdout,
-                "train_size": len(train_set),
-                "test_size": len(test_set),
-                "history": history,
-            }
-            live_report_path.write_text(generate_html(partial_output, auto_refresh=True, skill_name=name))
-
-        if verbose:
-            def print_eval_stats(label, results, elapsed):
-                pos = [r for r in results if r["should_trigger"]]
-                neg = [r for r in results if not r["should_trigger"]]
-                tp = sum(r["triggers"] for r in pos)
-                pos_runs = sum(r["runs"] for r in pos)
-                fn = pos_runs - tp
-                fp = sum(r["triggers"] for r in neg)
-                neg_runs = sum(r["runs"] for r in neg)
-                tn = neg_runs - fp
-                total = tp + tn + fp + fn
-                precision = tp / (tp + fp) if (tp + fp) > 0 else 1.0
-                recall = tp / (tp + fn) if (tp + fn) > 0 else 1.0
-                accuracy = (tp + tn) / total if total > 0 else 0.0
-                print(f"{label}: {tp+tn}/{total} correct, precision={precision:.0%} recall={recall:.0%} accuracy={accuracy:.0%} ({elapsed:.1f}s)", file=sys.stderr)
-                for r in results:
-                    status = "PASS" if r["pass"] else "FAIL"
-                    rate_str = f"{r['triggers']}/{r['runs']}"
-                    print(f"  [{status}] rate={rate_str} expected={r['should_trigger']}: {r['query'][:60]}", file=sys.stderr)
-
-            print_eval_stats("Train", train_results["results"], eval_elapsed)
-            if test_summary:
-                print_eval_stats("Test ", test_results["results"], 0)
-
-        if train_summary["failed"] == 0:
-            exit_reason = f"all_passed (iteration {iteration})"
-            if verbose:
-                print(f"\nAll train queries passed on iteration {iteration}!", file=sys.stderr)
+            partial = dict(report, best_description=description, best_score="in progress", iterations_run=iteration)
+            live_report_path.write_text(generate_html(partial, auto_refresh=True, skill_name=name))
+        if not scores["failed"] or iteration == max_iterations:
             break
+        description = improve_description(skill_name=name, skill_content=content, current_description=description,
+                                          eval_results=results, history=history, model=model,
+                                          log_dir=log_dir, iteration=iteration)
 
-        if iteration == max_iterations:
-            exit_reason = f"max_iterations ({max_iterations})"
-            if verbose:
-                print(f"\nMax iterations reached ({max_iterations}).", file=sys.stderr)
-            break
-
-        # Improve the description based on train results
+    best = max(history, key=lambda row: row["train_passed"])
+    train_score = f"{best['train_passed']}/{best['train_total']}"
+    test_score = None
+    if test:
+        final = evaluate(test, best["description"])
+        scores = final["summary"]
+        best.update(test_results=final["results"], test_passed=scores["passed"],
+                    test_failed=scores["failed"], test_total=scores["total"])
+        test_score = f"{scores['passed']}/{scores['total']}"
         if verbose:
-            print(f"\nImproving description...", file=sys.stderr)
-
-        t0 = time.time()
-        # Strip test scores from history so improvement model can't see them
-        blinded_history = [
-            {k: v for k, v in h.items() if not k.startswith("test_")}
-            for h in history
-        ]
-        new_description = improve_description(
-            skill_name=name,
-            skill_content=content,
-            current_description=current_description,
-            eval_results=train_results,
-            history=blinded_history,
-            model=model,
-            log_dir=log_dir,
-            iteration=iteration,
-        )
-        improve_elapsed = time.time() - t0
-
-        if verbose:
-            print(f"Proposed ({improve_elapsed:.1f}s): {new_description}", file=sys.stderr)
-
-        current_description = new_description
-
-    # Find the best iteration by TEST score (or train if no test set)
-    if test_set:
-        best = max(history, key=lambda h: h["test_passed"] or 0)
-        best_score = f"{best['test_passed']}/{best['test_total']}"
-    else:
-        best = max(history, key=lambda h: h["train_passed"])
-        best_score = f"{best['train_passed']}/{best['train_total']}"
-
-    if verbose:
-        print(f"\nExit reason: {exit_reason}", file=sys.stderr)
-        print(f"Best score: {best_score} (iteration {best['iteration']})", file=sys.stderr)
-
+            print(f"Frozen iteration {best['iteration']} held-out {test_score}", file=sys.stderr)
     return {
-        "exit_reason": exit_reason,
-        "original_description": original_description,
-        "best_description": best["description"],
-        "best_score": best_score,
-        "best_train_score": f"{best['train_passed']}/{best['train_total']}",
-        "best_test_score": f"{best['test_passed']}/{best['test_total']}" if test_set else None,
-        "final_description": current_description,
-        "iterations_run": len(history),
-        "holdout": holdout,
-        "train_size": len(train_set),
-        "test_size": len(test_set),
-        "history": history,
+        **report, "exposure": exposure, "exit_reason": "train_passed" if not best["train_failed"] else "max_iterations",
+        "best_iteration": best["iteration"], "best_description": best["description"],
+        "best_score": train_score, "best_train_score": train_score, "best_test_score": test_score,
+        "final_description": description, "iterations_run": len(history),
     }
 
 

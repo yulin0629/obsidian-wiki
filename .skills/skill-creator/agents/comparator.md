@@ -82,7 +82,7 @@ Compare A and B based on (in priority order):
 2. **Secondary**: Assertion pass rates (if applicable)
 3. **Tiebreaker**: If truly equal, declare a TIE
 
-Be decisive - ties should be rare. One output is usually better, even if marginally.
+Use a tie when differences do not affect task completion. Keep optional preferences separate. For a scored trial, use the frozen criteria and the blind vote protocol instead of constructing a new rubric.
 
 ### Step 7: Write Comparison Results
 

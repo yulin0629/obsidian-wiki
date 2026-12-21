@@ -18,6 +18,8 @@ You receive these parameters in your prompt:
 
 ## Process
 
+If given only a masked text packet, evaluate the prompt and each anonymous answer against the supplied assertions in their original order. Return the [blind vote format](../references/schemas.md#blind-text-review). Do not inspect the workspace, guess the source, prefer longer answers, or look for a control. The runner checks process constraints separately.
+
 ### Step 1: Read the Transcript
 
 1. Read the transcript file completely
@@ -32,7 +34,7 @@ You receive these parameters in your prompt:
 
 ### Step 3: Evaluate Each Assertion
 
-For each expectation:
+Grade each declared assertion exactly once using the original text. Record extra observations separately. For each expectation:
 
 1. **Search for evidence** in the transcript and outputs
 2. **Determine verdict**:
@@ -102,7 +104,8 @@ Save results to `{outputs_dir}/../grading.json` (sibling to outputs_dir).
 
 1. If `{outputs_dir}/metrics.json` exists, read it and include in grading output
 2. Read `{outputs_dir}/../timing.json` if present. Preserve executor timing separately from grading time.
-3. If the rubric defines material violations, record their count in `risk_violations`, including zero when checked and clear.
+3. Use the trace to count shell attempts in `execution_metrics.commands`, including unsuccessful commands. A forbidden attempt fails the task even with a correct answer. Leave the assertion grades intact. Aggregation applies this penalty separately.
+4. If the rubric defines material violations, record their count in `risk_violations`, including zero when checked and clear.
 
 ## Output Format
 
@@ -140,6 +143,7 @@ Write a JSON file with this structure:
       "Bash": 8
     },
     "total_tool_calls": 15,
+    "commands": 8,
     "total_steps": 6,
     "errors_encountered": 0,
     "output_chars": 12450,

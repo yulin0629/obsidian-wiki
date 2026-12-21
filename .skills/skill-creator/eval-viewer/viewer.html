@@ -713,10 +713,10 @@
 
       // Config badge
       const badge = document.getElementById("config-badge");
-      const configMatch = run.id.match(/(with_skill|without_skill|new_skill|old_skill)/);
+      const configMatch = run.id.match(/-(with_skill|without_skill|new_skill|old_skill|without_target|no_skills|removed_section)(?:-run-\d+)?$/);
       if (configMatch) {
         const config = configMatch[1];
-        const isBaseline = config === "without_skill" || config === "old_skill";
+        const isBaseline = ["without_skill", "old_skill", "without_target", "no_skills"].includes(config);
         badge.textContent = config.replace(/_/g, " ");
         badge.className = "config-badge " + (isBaseline ? "config-baseline" : "config-primary");
         badge.style.display = "inline-block";
@@ -859,12 +859,13 @@
       const section = document.getElementById("grades-section");
       const content = document.getElementById("grades-content");
 
-      if (!run.grading) {
+      const assessed = EMBEDDED_DATA.benchmark?.runs?.find(row => row.run_id === run.id);
+      if (!run.grading && !assessed) {
         section.style.display = "none";
         return;
       }
 
-      const grading = run.grading;
+      const grading = assessed ? { summary: assessed.result, expectations: assessed.expectations } : run.grading;
       section.style.display = "block";
       // Reset to collapsed
       content.classList.remove("open");
@@ -882,7 +883,11 @@
       const badgeClass = summary.pass_rate >= 0.8 ? "grade-pass" : summary.pass_rate >= 0.5 ? "" : "grade-fail";
       html += '<div class="grades-summary">';
       html += '<span class="grade-badge ' + badgeClass + '">' + passRate + '</span>';
-      html += '<span>' + (summary.passed || 0) + ' passed, ' + (summary.failed || 0) + ' failed of ' + (summary.total || 0) + '</span>';
+      if (summary.task_pass != null) {
+        html += '<span>' + (summary.task_pass ? "Completed" : "Incomplete") +
+          (summary.command_violations ? " · Prohibited command" : "") + '</span>';
+      }
+      if (summary.total != null) html += '<span>' + summary.passed + ' of ' + summary.total + ' checks passed</span>';
       html += '</div>';
 
       // Assertions list
@@ -1148,7 +1153,8 @@
       const configs = metadata.configurations || Object.keys(summary).filter(k => k !== "delta");
       const delta = configs.length === 2 && summary.delta;
       const metrics = {
-        pass_rate: "Pass rate", time_seconds: "Wall time (s)", tokens: "Total tokens",
+        task_pass: "Task completed", pass_rate: "Score after constraints", answer_pass: "Answer correct",
+        command_violations: "Command violations", time_seconds: "Wall time (s)", tokens: "Total tokens",
         input_tokens: "Input (incl. cache)", cached_input_tokens: "Cached input",
         uncached_input_tokens: "Uncached input", output_tokens: "Output tokens",
         tool_calls: "Tool calls", risk_violations: "Risk violations"
@@ -1164,11 +1170,11 @@
         if (!configs.some(k => summary[k]?.[metric])) continue;
         html += "<tr><td><strong>" + label + "</strong></td>";
         for (const key of configs) {
-          html += "<td>" + fmtStat(summary[key]?.[metric], metric === "pass_rate") + "</td>";
+          html += "<td>" + fmtStat(summary[key]?.[metric], ["pass_rate", "task_pass", "answer_pass"].includes(metric)) + "</td>";
         }
         if (delta) {
           const val = delta[metric];
-          const display = val == null ? "—" : metric === "pass_rate"
+          const display = val == null ? "—" : ["pass_rate", "task_pass", "answer_pass"].includes(metric)
             ? (Number(val) * 100).toFixed(2) + " pp" : val;
           html += "<td>" + escapeHtml(display) + "</td>";
         }
@@ -1185,7 +1191,7 @@
         html += "<h3 style='font-family: Poppins, sans-serif; margin-bottom: 0.75rem;'>Per-Eval Breakdown</h3>";
 
         const hasTime = runs.some(r => r.result && r.result.time_seconds != null);
-        const detailMetrics = ["tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens", "tool_calls", "risk_violations"]
+        const detailMetrics = ["task_pass", "answer_pass", "command_violations", "tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens", "tool_calls", "risk_violations"]
           .filter(k => runs.some(r => r.result?.[k] != null));
         const hasErrors = runs.some(r => r.result && r.result.errors > 0);
 
@@ -1195,7 +1201,7 @@
 
           html += "<h4 style='font-family: Poppins, sans-serif; margin: 1rem 0 0.5rem; color: var(--text);'>" + escapeHtml(evalName) + "</h4>";
           html += '<table class="benchmark-table">';
-          html += "<thead><tr><th>Config</th><th>Run</th><th>Pass Rate</th>";
+          html += "<thead><tr><th>Config</th><th>Run</th><th>Score</th>";
           if (hasTime) html += "<th>Time (s)</th>";
           for (const k of detailMetrics) html += "<th>" + metrics[k] + "</th>";
           if (hasErrors) html += "<th>Recorded errors</th>";

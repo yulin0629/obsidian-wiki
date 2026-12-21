@@ -128,7 +128,7 @@
 
     function exportEvalSet() {
       const valid = evalItems.filter(i => i.query.trim() !== '');
-      const data = valid.map(i => ({ query: i.query.trim(), should_trigger: i.should_trigger }));
+      const data = valid.map(i => ({ ...i, query: i.query.trim() }));
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

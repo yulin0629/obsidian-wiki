@@ -205,7 +205,7 @@ You receive these parameters in your prompt:
 ### Step 1: Read Benchmark Data
 
 1. Read the benchmark.json containing all run results
-2. Note the configurations tested (with_skill, without_skill)
+2. Check the stage, actual skill availability and configurations. Separate target removal from disabling all skills.
 3. Understand the run_summary aggregates already calculated
 
 ### Step 2: Analyze Per-Assertion Patterns
@@ -218,6 +218,8 @@ For each expectation across all runs:
 - Is it **highly variable**? (flaky expectation or non-deterministic behavior)
 
 ### Step 3: Analyze Cross-Eval Patterns
+
+Separate development cases, held-out tasks and local lookup questions. Report ties as inconclusive. A repeated prompt is one case, even when attempted many times. Compare fully successful tasks separately from assertion fractions and tool compliance. Avoid causal claims from usage counts, token totals, or platform-specific knowledge.
 
 Look for patterns across evals:
 - Are certain eval types consistently harder/easier?

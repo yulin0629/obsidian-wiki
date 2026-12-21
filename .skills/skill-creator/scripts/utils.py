@@ -1,7 +1,11 @@
 """Shared utilities for skill-creator scripts."""
 
+import unicodedata
 from pathlib import Path
 
+
+def normalize(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
 def parse_skill_md(skill_path: Path) -> tuple[str, str, str]:

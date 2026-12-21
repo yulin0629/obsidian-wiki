@@ -10,13 +10,23 @@ import json
 import math
 import re
 import statistics
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+if not __package__:
+    # Keep the standalone script entry point working outside the skill root.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import blind_review
+from scripts.trial_plan import rubric, verify
+
 METRICS = {
-    "pass_rate": "Pass rate", "time_seconds": "Wall time (s)", "tokens": "Total tokens",
+    "task_pass": "Task completed", "pass_rate": "Score after constraints",
+    "time_seconds": "Wall time (s)", "tokens": "Total tokens",
     "input_tokens": "Input (incl. cache)", "cached_input_tokens": "Cached input",
     "uncached_input_tokens": "Uncached input", "output_tokens": "Output tokens",
+    "answer_pass": "Answer correct", "command_violations": "Command violations",
     "tool_calls": "Tool calls", "risk_violations": "Risk violations",
 }
 
@@ -48,8 +58,8 @@ def numeric(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def load_trial(directory):
-    grade = read_object(directory / "grading.json")
+def load_trial(directory, command_policy="allow", reviewed=None):
+    grade = reviewed if reviewed is not None else read_object(directory / "grading.json")
     # The grader's duration may include evaluation overhead. Never use character
     # counts to replace measured tokens, even for legacy results.
     path = directory / "timing.json"
@@ -84,7 +94,7 @@ def load_trial(directory):
     expectations = grade.get("expectations", [])
     if not isinstance(expectations, list) or any(
         not isinstance(e, dict) or not e.get("text") or type(e.get("passed")) is not bool
-        or not e.get("evidence") for e in expectations
+        or not isinstance(e.get("evidence"), str) or not e["evidence"].strip() for e in expectations
     ):
         raise ValueError("Incomplete expectations")
     if expectations:
@@ -93,6 +103,8 @@ def load_trial(directory):
                 or passed != result.get("passed", passed)
                 or abs(result["pass_rate"] - passed / len(expectations)) > 0.005001):
             raise ValueError("Expectations disagree with summary")
+        result.update(passed=passed, total=len(expectations), failed=len(expectations) - passed,
+                      pass_rate=passed / len(expectations))
 
     parts = ("input_tokens", "cached_input_tokens", "output_tokens")
     if any(key in timing for key in parts):
@@ -105,6 +117,19 @@ def load_trial(directory):
     for src, key in [("total_tool_calls", "tool_calls"), ("errors_encountered", "errors")]:
         if src in metrics:
             result[key] = count(metrics[src], src)
+    if command_policy not in ("allow", "forbid"):
+        raise ValueError("Invalid command_policy")
+    forbidden = command_policy == "forbid"
+    violation = forbidden and count(metrics.get("commands"), "commands") > 0
+    correct = grade.get("answer_correct", result["pass_rate"] == 1)
+    if type(correct) is not bool or (
+        "answer_correct" in grade and result["pass_rate"] != int(correct and not violation)
+    ):
+        raise ValueError("Answer and command compliance disagree with grade")
+    result.update(answer_pass=int(correct), task_pass=int(correct and not violation),
+                  command_violations=int(violation))
+    if violation:
+        result["pass_rate"] = 0
     if "risk_violations" in grade:
         result["risk_violations"] = count(grade["risk_violations"], "risk_violations")
 
@@ -118,7 +143,9 @@ def load_trial(directory):
     }
 
 
-def load_run_results(root):
+def load_run_results(root, reviewed=None):
+    if reviewed is None:
+        reviewed = {}
     search = root / "runs" if (root / "runs").is_dir() else root
     if search != root and any(root.glob("eval-*")):
         raise ValueError("Ambiguous workspace and runs/ layouts")
@@ -134,6 +161,11 @@ def load_run_results(root):
         if case_id in cases:
             raise ValueError(f"Repeated eval_id {case_id}")
         cases.add(case_id)
+        declared = rubric(meta["assertions"]) if "assertions" in meta else None
+        scoring = meta.get("scoring", "rubric" if declared else "legacy")
+        if scoring not in ("rubric", "exact_json", "legacy") or (scoring == "rubric") != bool(declared):
+            raise ValueError(f"Conflicting or missing scoring criteria for {case.name}")
+        observed = None
         for config in sorted(case.iterdir()):
             if not config.is_dir() or config.name in ("inputs", "outputs") or config.name.startswith("."):
                 continue
@@ -150,10 +182,21 @@ def load_run_results(root):
                 else:
                     raise ValueError(f"Invalid run directory {path}")
                 try:
-                    trial = load_trial(path)
+                    if ("controls" in meta) != (path in reviewed):
+                        raise ValueError("Missing or unexpected blind review")
+                    trial = load_trial(path, meta.get("command_policy", "allow"), reviewed.get(path))
+                    texts = [e["text"] for e in trial["expectations"]]
+                    keys = rubric(texts) if texts else set()
+                    if (declared is not None and keys != declared) or (observed is not None and keys != observed):
+                        raise ValueError("Graded assertions differ from the case or another trial")
+                    observed = keys
+                    if scoring == "exact_json" and (keys or trial["result"].get("total") != 1):
+                        raise ValueError("Exact answers require a single binary grade")
                 except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
                     raise ValueError(f"{path}: {exc}") from exc
-                runs.append(dict(trial, eval_id=case_id, eval_name=meta.get("eval_name"),
+                runs.append(dict(trial, scoring=scoring, command_policy=meta.get("command_policy"),
+                                 run_id=path.relative_to(root).as_posix().replace("/", "-"),
+                                 eval_id=case_id, eval_name=meta.get("eval_name"),
                                  configuration=config.name, run_number=number))
 
     configs = sorted({r["configuration"] for r in runs},
@@ -164,6 +207,8 @@ def load_run_results(root):
     plan_path = root / "benchmark_plan.json"
     if plan_path.exists():
         plan = read_object(plan_path)
+        if "evidence_files" in plan and not (root / "frozen.json").is_file():
+            raise ValueError("Missing frozen plan for recorded evidence")
         if (sorted(plan["eval_ids"]) != sorted(cases)
                 or sorted(plan["configurations"]) != sorted(configs)
                 or count(plan["runs_per_configuration"], "repeats") != repeats):
@@ -190,7 +235,13 @@ def load_run_results(root):
 
 
 def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: str = "") -> dict:
-    runs, configs, repeats = load_run_results(benchmark_dir)
+    frozen = verify(benchmark_dir) if (benchmark_dir / "frozen.json").exists() else None
+    if frozen:
+        if skill_name and skill_name != frozen["skill"]:
+            raise ValueError("Different skill name than frozen plan")
+        skill_name = frozen["skill"]
+    reviewed, checks = blind_review.grades(benchmark_dir) if frozen else ({}, 0)
+    runs, configs, repeats = load_run_results(benchmark_dir, reviewed)
     summary = {}
     for config in configs:
         rows = [r["result"] for r in runs if r["configuration"] == config]
@@ -200,9 +251,45 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
         a, b = (summary[c] for c in configs)
         summary["delta"] = {k: f"{a[k]['mean'] - b[k]['mean']:+.4f}" for k in a}
     notes = []
+    exposure = frozen["exposure"] if frozen else None
+    if checks:
+        notes.append(f"Passed {checks} blind control checks. Controls excluded from task scores.")
+    if exposure is None:
+        notes.append("No frozen plan or prompt history. Exploratory only.")
+    elif exposure["stage"] == "development":
+        notes.append("Development cases, including possible repeats. No held-out estimate.")
+    else:
+        notes.append("Held out against the local prompt and scenario history. Semantic overlap needs review.")
+    if any(r["scoring"] == "legacy" for r in runs):
+        notes.append("Undeclared scoring criteria. Shared omissions cannot be ruled out. Exploratory only.")
+    if any(r["result"]["command_violations"] for r in runs):
+        notes.append("A prohibited command fails the trial. Compare answer correctness with completion.")
+    if any(r["command_policy"] is None for r in runs):
+        notes.append("At least one case has no command policy. A zero count cannot establish compliance.")
+    if "without_skill" in configs:
+        notes.append("Legacy without_skill: omission of the target alone cannot establish a skill-free baseline.")
+    if "no_skills" in configs and "without_target" in configs:
+        notes.append("Without target keeps other skills available. No skills removes the whole skill catalog.")
+    if "risk_violations" in runs[0]["result"] and any(r["scoring"] == "exact_json" for r in runs):
+        notes.append("Exact-answer risk counts cover listed forbidden values only. Other errors may be unflagged.")
+    ablation = None
+    if {"with_skill", "removed_section"}.issubset(configs):
+        ablation = {"wins": 0, "ties": 0, "losses": 0}
+        differences = {}
+        signs = {"with_skill": 1, "removed_section": -1}
+        for row in runs:
+            sign = signs.get(row["configuration"], 0)
+            case = row["eval_id"]
+            differences[case] = differences.get(case, 0) + sign * row["result"]["task_pass"]
+        for diff in differences.values():
+            ablation["wins" if diff > 0 else "losses" if diff < 0 else "ties"] += 1
+        notes.append("Intact vs removed by case (fully passing attempts): "
+                     "{wins} wins, {ties} ties, {losses} losses. Ties are inconclusive.".format(**ablation))
     if not (benchmark_dir / "benchmark_plan.json").exists():
         notes.append("No predeclared plan. Only observed cases and repeats could be checked.")
-    if "cached_input_tokens" not in runs[0]["result"]:
+    if "cached_input_tokens" in runs[0]["result"]:
+        notes.append("Token totals include cache hits and tool exchanges. A difference alone cannot establish cost savings.")
+    else:
         notes.append("Cache breakdown unavailable. Total tokens alone cannot establish monetary savings.")
     if "risk_violations" not in runs[0]["result"]:
         notes.append("Risk was not scored.")
@@ -214,14 +301,15 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
         notes.append("Risk violations recorded. Review individual trials before accepting a change.")
     return {
         "metadata": {
-            "skill_name": skill_name, "skill_path": skill_path,
+            "skill_name": skill_name, "skill_path": skill_path, "exposure": exposure,
+            "controls_checked": checks,
             "benchmark_id": runs[0]["benchmark_id"],
             "executor_model": runs[0]["model"], "analyzer_model": None,
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evals_run": sorted({r["eval_id"] for r in runs}),
             "runs_per_configuration": repeats, "configurations": configs,
         },
-        "runs": runs, "run_summary": summary, "notes": notes,
+        "runs": runs, "run_summary": summary, "notes": notes, "ablation": ablation,
     }
 
 
@@ -236,7 +324,7 @@ def generate_markdown(benchmark: dict) -> str:
         f"# Skill Benchmark — {meta['skill_name']}",
         "", f"Model {meta['executor_model'] or 'unrecorded'} · {meta['timestamp']}",
         f"Cases: {len(meta['evals_run'])}. Trials per case per configuration: {meta['runs_per_configuration']}.",
-        "", "Mean ± sample standard deviation (min–max). Pass rates are fractions.", "",
+        "", "Mean ± sample standard deviation (min–max). Completion requires all checks and hard constraints.", "",
         "| " + " | ".join(columns) + " |", "|" + "---|" * len(columns),
     ]
     for key, label in METRICS.items():
@@ -245,7 +333,7 @@ def generate_markdown(benchmark: dict) -> str:
         cells = [label]
         for config in configs:
             s = summary[config][key]
-            cells.append(f"{s['mean']} ± {s['stddev']} ({s['min']}–{s['max']})")
+            cells.append(f"{s['mean']} ± {s['stddev']} ({round(s['min'], 4)}–{round(s['max'], 4)})")
         if delta:
             cells.append(delta[key])
         lines.append("| " + " | ".join(cells) + " |")

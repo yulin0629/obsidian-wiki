@@ -16,7 +16,7 @@ from pathlib import Path
 def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") -> str:
     """Generate HTML report from loop output data. If auto_refresh is True, adds a meta refresh tag."""
     history = data.get("history", [])
-    holdout = data.get("holdout", 0)
+    final = next((h for h in history if h.get("test_results")), {})
     title_prefix = html.escape(skill_name + " \u2014 ") if skill_name else ""
 
     # Get all unique queries from train and test sets, with should_trigger info
@@ -25,8 +25,8 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
     if history:
         for r in history[0].get("train_results", history[0].get("results", [])):
             train_queries.append({"query": r["query"], "should_trigger": r.get("should_trigger", True)})
-        if history[0].get("test_results"):
-            for r in history[0].get("test_results", []):
+        if final.get("test_results"):
+            for r in final.get("test_results", []):
                 test_queries.append({"query": r["query"], "should_trigger": r.get("should_trigger", True)})
 
     refresh_tag = '    <meta http-equiv="refresh" content="5">\n' if auto_refresh else ""
@@ -148,18 +148,19 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
 <body>
     <h1>""" + title_prefix + """Skill Description Optimization</h1>
     <div class="explainer">
-        <strong>Optimizing your skill's description.</strong> This page updates automatically as Claude tests different versions of your skill's description. Each row is an iteration — a new description attempt. The columns show test queries: green checkmarks mean the skill triggered correctly (or correctly didn't trigger), red crosses mean it got it wrong. The "Train" score shows performance on queries used to improve the description; the "Test" score shows performance on held-out queries the optimizer hasn't seen. When it's done, Claude will apply the best-performing description to your skill.
+        Each row shows a description scored on training queries. The highest training score selects a candidate, with ties going to the earliest version. Only that version is evaluated on the held-out queries. A dash means untested. A positive needs confirmed loads. A negative requires attempts below threshold. Counts below each mark show loads, attempts and denials.
     </div>
 """]
 
     # Summary section
     best_test_score = data.get('best_test_score')
-    best_train_score = data.get('best_train_score')
+    state = "pending" if data.get("test_size") else "training only"
     html_parts.append(f"""
     <div class="summary">
         <p><strong>Original:</strong> {html.escape(data.get('original_description', 'N/A'))}</p>
         <p class="best"><strong>Best:</strong> {html.escape(data.get('best_description', 'N/A'))}</p>
-        <p><strong>Best Score:</strong> {data.get('best_score', 'N/A')} {'(test)' if best_test_score else '(train)'}</p>
+        <p><strong>Selected on training</strong> {data.get('best_train_score', data.get('best_score', 'N/A'))}
+        · <strong>Held-out</strong> {best_test_score or state}</p>
         <p><strong>Iterations:</strong> {data.get('iterations_run', 0)} | <strong>Train:</strong> {data.get('train_size', '?')} | <strong>Test:</strong> {data.get('test_size', '?')}</p>
     </div>
 """)
@@ -203,11 +204,7 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
 """)
 
     # Find best iteration for highlighting
-    if test_queries:
-        best_iter = max(history, key=lambda h: h.get("test_passed") or 0).get("iteration")
-    else:
-        best_iter = max(history, key=lambda h: h.get("train_passed", h.get("passed", 0))).get("iteration")
-
+    best_iter = data.get("best_iteration")
     # Add rows for each iteration
     for h in history:
         iteration = h.get("iteration", "?")
@@ -223,22 +220,9 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
         train_by_query = {r["query"]: r for r in train_results}
         test_by_query = {r["query"]: r for r in test_results} if test_results else {}
 
-        # Compute aggregate correct/total runs across all retries
-        def aggregate_runs(results: list[dict]) -> tuple[int, int]:
-            correct = 0
-            total = 0
-            for r in results:
-                runs = r.get("runs", 0)
-                triggers = r.get("triggers", 0)
-                total += runs
-                if r.get("should_trigger", True):
-                    correct += triggers
-                else:
-                    correct += runs - triggers
-            return correct, total
-
-        train_correct, train_runs = aggregate_runs(train_results)
-        test_correct, test_runs = aggregate_runs(test_results)
+        train_correct, train_runs = train_passed, train_total
+        test_correct, test_runs = test_passed or 0, test_total or 0
+        test_display = f"{test_correct}/{test_runs}" if test_runs else "—"
 
         # Determine score classes
         def score_class(correct: int, total: int) -> str:
@@ -258,7 +242,7 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
         html_parts.append(f"""            <tr class="{row_class}">
                 <td>{iteration}</td>
                 <td><span class="score {train_class}">{train_correct}/{train_runs}</span></td>
-                <td><span class="score {test_class}">{test_correct}/{test_runs}</span></td>
+                <td><span class="score {test_class}">{test_display}</span></td>
                 <td class="description">{html.escape(description)}</td>
 """)
 
@@ -266,25 +250,28 @@ def generate_html(data: dict, auto_refresh: bool = False, skill_name: str = "") 
         for qinfo in train_queries:
             r = train_by_query.get(qinfo["query"], {})
             did_pass = r.get("pass", False)
-            triggers = r.get("triggers", 0)
-            runs = r.get("runs", 0)
+            counts = (f"{r.get('triggers', 0)}/{r.get('runs', 0)} loaded · "
+                      f"{r.get('attempts', '?')} attempted · {r.get('denied', '?')} denied")
 
             icon = "✓" if did_pass else "✗"
             css_class = "pass" if did_pass else "fail"
 
-            html_parts.append(f'                <td class="result {css_class}">{icon}<span class="rate">{triggers}/{runs}</span></td>\n')
+            html_parts.append(f'                <td class="result {css_class}">{icon}<span class="rate">{counts}</span></td>\n')
 
         # Add result for each test query (with different background)
         for qinfo in test_queries:
-            r = test_by_query.get(qinfo["query"], {})
+            if qinfo["query"] not in test_by_query:
+                html_parts.append('                <td class="result test-result">—</td>\n')
+                continue
+            r = test_by_query[qinfo["query"]]
             did_pass = r.get("pass", False)
-            triggers = r.get("triggers", 0)
-            runs = r.get("runs", 0)
+            counts = (f"{r.get('triggers', 0)}/{r.get('runs', 0)} loaded · "
+                      f"{r.get('attempts', '?')} attempted · {r.get('denied', '?')} denied")
 
             icon = "✓" if did_pass else "✗"
             css_class = "pass" if did_pass else "fail"
 
-            html_parts.append(f'                <td class="result test-result {css_class}">{icon}<span class="rate">{triggers}/{runs}</span></td>\n')
+            html_parts.append(f'                <td class="result test-result {css_class}">{icon}<span class="rate">{counts}</span></td>\n')
 
         html_parts.append("            </tr>\n")
 

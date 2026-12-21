@@ -17,7 +17,7 @@ Defines the evals for a skill. Located at `evals/evals.json` within the skill di
       "prompt": "User's example prompt",
       "expected_output": "Description of expected result",
       "files": ["evals/files/sample1.pdf"],
-      "expectations": [
+      "assertions": [
         "The output includes X",
         "The skill used script Y"
       ]
@@ -32,7 +32,7 @@ Defines the evals for a skill. Located at `evals/evals.json` within the skill di
 - `evals[].prompt`: The task to execute
 - `evals[].expected_output`: Human-readable description of success
 - `evals[].files`: Optional list of input file paths (relative to skill root)
-- `evals[].expectations`: List of verifiable statements
+- `evals[].assertions`: List of verifiable statements
 
 ---
 
@@ -102,10 +102,10 @@ Output from the grader agent. Located at `<run-dir>/grading.json`.
     }
   ],
   "summary": {
-    "passed": 2,
+    "passed": 1,
     "failed": 1,
-    "total": 3,
-    "pass_rate": 0.67
+    "total": 2,
+    "pass_rate": 0.5
   },
   "execution_metrics": {
     "tool_calls": {
@@ -114,6 +114,7 @@ Output from the grader agent. Located at `<run-dir>/grading.json`.
       "Bash": 8
     },
     "total_tool_calls": 15,
+    "commands": 8,
     "total_steps": 6,
     "errors_encountered": 0,
     "output_chars": 12450,
@@ -219,77 +220,83 @@ Input includes cached input. Total equals input plus output. When the breakdown 
 
 Give each iteration a unique `benchmark_id`. Set the same ID and `model` in the plan and every timing record, with a different `trial_id` for each session. Declare `eval_ids`, ordered `configurations`, and `runs_per_configuration` before the first trial. Use `eval-<id>-<name>/<configuration>/run-<number>/` with consecutive repeats from 1. A single trial may use `<configuration>/` directly. Keep `eval_metadata.json` at case level. Legacy runs without a plan can only be checked against observed cases and repetitions.
 
+In each `eval_metadata.json`, record the numeric `eval_id`, prompt, optional scenario `group`, and `command_policy` (`allow` or `forbid`). For rubric grading, give a nonempty `assertions` list of unique strings. Every trial must grade that exact set once each, with a Boolean and supporting text. For fixed JSON use `scoring: "exact_json"`, no assertions and a plan containing `case_sha256` for the case including the expected value. Record a single binary grade. When the task prohibits commands include the observed `commands` count in `execution_metrics`. An attempted shell command fails the task even if the answer is correct. Keep `answer_correct` as the Boolean answer verdict when the runner already applied this penalty.
+
+Before starting, run `python -m scripts.trial_plan DIR --skill-name NAME --stage development` or use `holdout` for the locked final set. This fingerprints the plan and criteria in `frozen.json`. A per-machine index under `$XDG_STATE_HOME/skill-creator/exposure.sqlite3` (default `~/.local/state`) stores hashes of normalized prompts and skill-scoped group names. A reservation counts even after interruption. Only this index omits raw text. Protect trial directories. Absence from local history does not rule out semantic overlap or exposure elsewhere.
+
+## Blind text review
+
+For a final text rubric, include `controls` in the case metadata before freezing. Provide a valid alternative and a realistic single mistake with the same style and similar length. For the boarding-time example in SKILL.md use:
+
+```json
+{"valid":"Be at Bay 4 at 16:47 UTC.","near_miss":"Be at Bay 4 at 16:56 UTC.","fails":"Gives the correct latest time and zone."}
+```
+
+Keep each trial's `outputs/answer.txt`, `timing.json`, and `execution.json` with observed `total_tool_calls` and `commands`. Use numbered run directories. Run `python -m scripts.blind_review DIR` once. Controls must be distinct and within the range of observed answer lengths. If a control fails validation, retain the run as exploratory. Revise the controls on development cases before trying a new final scenario.
+
+Send only `blind.json` to independent graders in fresh contexts. Withhold keys, paths, model identities, execution logs and other reviewers' votes. Check for self-identification in answers. Give each grader the instructions to evaluate every alias against every listed assertion in order. Keep one `review-<id>.json` per grader in DIR.
+
+```json
+{"reviewer":"reviewer-id","votes":{"opaque-alias":{"passed":[true,false],"evidence":["Exact time and zone.","Bay absent."]}}}
+```
+
+Run `python -m scripts.aggregate_benchmark DIR`. All reviewers must grade both controls exactly. Resolve ties with an additional independent review of the same packet. Identical answers share a vote, while command checks remain per run. For critical decisions, inspect dissenting judgments and verify reviewer independence outside the script. A name alone cannot establish independence.
+
 ## benchmark.json
 
-Output from Benchmark mode. Located at `benchmarks/<timestamp>/benchmark.json`.
+The aggregator writes this next to the plan. The excerpt illustrates one complete answer and one partial answer on a single development case. Each trial uses its own session. Timing and token summaries are omitted here for brevity.
 
 ```json
 {
   "metadata": {
-    "skill_name": "pdf",
-    "skill_path": "/path/to/pdf",
-    "executor_model": "claude-sonnet-4-20250514",
-    "analyzer_model": "most-capable-model",
-    "timestamp": "2026-01-15T10:30:00Z",
-    "evals_run": [1, 2, 3],
-    "runs_per_configuration": 3
+    "skill_name": "route-planner",
+    "benchmark_id": "iteration-id",
+    "executor_model": "model-id",
+    "exposure": {"stage": "development", "questions": 1, "reused_keys": 0},
+    "controls_checked": 0,
+    "configurations": ["with_skill", "without_target"],
+    "evals_run": [1],
+    "runs_per_configuration": 1
   },
-
   "runs": [
     {
-      "eval_id": 1,
-      "eval_name": "Ocean",
-      "configuration": "with_skill",
-      "run_number": 1,
+      "eval_id": 1, "eval_name": "routes", "configuration": "with_skill", "run_number": 1,
       "result": {
-        "pass_rate": 0.85,
-        "passed": 6,
-        "failed": 1,
-        "total": 7,
-        "time_seconds": 42.5,
-        "tokens": 3800,
-        "tool_calls": 18,
-        "errors": 0
+        "pass_rate": 1, "passed": 2, "failed": 0, "total": 2,
+        "task_pass": 1, "answer_pass": 1, "command_violations": 0,
+        "time_seconds": 6.5, "tokens": 380
       },
       "expectations": [
-        {"text": "...", "passed": true, "evidence": "..."}
-      ],
-      "notes": [
-        "Used 2023 data, may be stale",
-        "Fell back to text overlay for non-fillable fields"
+        {"text": "Gives the correct latest time and zone.", "passed": true, "evidence": "16:47 UTC"},
+        {"text": "Names the correct bay.", "passed": true, "evidence": "Bay 4"}
+      ]
+    },
+    {
+      "eval_id": 1, "eval_name": "routes", "configuration": "without_target", "run_number": 1,
+      "result": {
+        "pass_rate": 0.5, "passed": 1, "failed": 1, "total": 2,
+        "task_pass": 0, "answer_pass": 0, "command_violations": 0,
+        "time_seconds": 4.5, "tokens": 310
+      },
+      "expectations": [
+        {"text": "Gives the correct latest time and zone.", "passed": true, "evidence": "16:47 UTC"},
+        {"text": "Names the correct bay.", "passed": false, "evidence": "No bay specified."}
       ]
     }
   ],
-
   "run_summary": {
-    "with_skill": {
-      "pass_rate": {"mean": 0.85, "stddev": 0.05, "min": 0.80, "max": 0.90},
-      "time_seconds": {"mean": 45.0, "stddev": 12.0, "min": 32.0, "max": 58.0},
-      "tokens": {"mean": 3800, "stddev": 400, "min": 3200, "max": 4100}
-    },
-    "without_skill": {
-      "pass_rate": {"mean": 0.35, "stddev": 0.08, "min": 0.28, "max": 0.45},
-      "time_seconds": {"mean": 32.0, "stddev": 8.0, "min": 24.0, "max": 42.0},
-      "tokens": {"mean": 2100, "stddev": 300, "min": 1800, "max": 2500}
-    },
-    "delta": {
-      "pass_rate": "+0.50",
-      "time_seconds": "+13.0",
-      "tokens": "+1700"
-    }
+    "with_skill": {"pass_rate": {"mean": 1, "stddev": 0, "min": 1, "max": 1}},
+    "without_target": {"pass_rate": {"mean": 0.5, "stddev": 0, "min": 0.5, "max": 0.5}},
+    "delta": {"pass_rate": "+0.5000"}
   },
-
-  "notes": [
-    "Assertion 'Output is a PDF file' passes 100% in both configurations - may not differentiate skill value",
-    "Eval 3 shows high variance (50% ± 40%) - may be flaky or model-dependent",
-    "Without-skill runs consistently fail on table extraction expectations",
-    "Skill adds 13s average execution time but improves pass rate by 50%"
-  ]
+  "notes": ["Development cases, including possible repeats. No held-out estimate."],
+  "ablation": null
 }
 ```
 
 **Fields:**
-- `metadata`: Information about the benchmark run
+- `ablation`: Case wins, ties and losses comparing fully successful attempts with and without the passage. Ties give no evidence of dispensability.
+- `metadata`: Information about the benchmark run, including the stage under `exposure` and the number of reviewer-control pairs in `controls_checked`
   - `skill_name`: Name of the skill
   - `timestamp`: When the benchmark was run
   - `evals_run`: List of eval names or IDs
@@ -297,15 +304,15 @@ Output from Benchmark mode. Located at `benchmarks/<timestamp>/benchmark.json`.
 - `runs[]`: Individual run results
   - `eval_id`: Numeric eval identifier
   - `eval_name`: Human-readable eval name (used as section header in the viewer)
-  - `configuration`: Condition name from the plan, for example `with_skill`, `without_skill`, `old_skill` or `removed_section`
+  - `configuration`: Condition name from the plan, such as `with_skill`, `without_target`, `no_skills`, `old_skill` or `removed_section`
   - `run_number`: Integer run number (1, 2, 3...)
-  - `result`: Nested object with `pass_rate`, `passed`, `total`, `time_seconds`, `tokens`, `errors`
+  - `result`: `task_pass` requires complete success, `pass_rate` allows partial credit subject to hard constraints, `answer_pass` ignores command penalties and `command_violations` flags a forbidden attempt. `time_seconds` and `tokens` exclude grading.
 - `run_summary`: Statistical aggregates per configuration
-  - `with_skill` / `without_skill`: Each contains `pass_rate`, `time_seconds`, `tokens` objects with `mean` and `stddev` fields
+  - Per configuration: Each contains `pass_rate`, `time_seconds`, `tokens` objects with `mean` and `stddev` fields
   - `delta`: For exactly two conditions, the first minus the second, with difference strings like `"+0.50"`, `"+13.0"`, `"+1700"`
 - `notes`: Freeform observations from the analyzer
 
-**Important:** The viewer reads these field names exactly. Using `config` instead of `configuration`, or putting `pass_rate` at the top level of a run instead of nested under `result`, will cause the viewer to show empty/zero values. Always reference this schema when generating benchmark.json manually.
+**Important:** The viewer reads these field names exactly. Using `config` instead of `configuration`, or putting `pass_rate` at the top level of a run instead of nested under `result`, will cause the viewer to show empty/zero values. Generate the report from the trial evidence using the aggregator.
 
 ---
 

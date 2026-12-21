@@ -49,6 +49,13 @@ class BenchmarkTests(unittest.TestCase):
         (d / "timing.json").write_text(json.dumps(timing))
         return d
 
+    def test_direct_cli_remains_usable_outside_the_skill_directory(self):
+        self.add("eval-1/with_skill", 10, 100)
+        self.add("eval-1/without_target", 20, 150)
+        subprocess.run([sys.executable, "-B", ROOT / "scripts/aggregate_benchmark.py", self.root],
+                       cwd=self.root, check=True, capture_output=True)
+        self.assertEqual(len(json.loads((self.root / "benchmark.json").read_text())["runs"]), 2)
+
     def test_real_token_delta_and_executor_wall_time_in_both_layouts(self):
         for prefix, suffix in [("", ""), ("runs/", "/run-1")]:
             with self.subTest(layout=prefix), tempfile.TemporaryDirectory() as td:
@@ -155,3 +162,63 @@ class BenchmarkTests(unittest.TestCase):
                 self.run_cli(False)
         path.write_text(json.dumps(timing))
         self.assertEqual(len(self.run_cli()["runs"]), 2)
+
+    def rubric(self, folder, texts):
+        path = folder / "grading.json"
+        grade = json.loads(path.read_text())
+        grades = [{"text": s, "passed": s != "hard", "evidence": "checked output"} for s in texts]
+        n = sum(row["passed"] for row in grades)
+        grade.update(expectations=grades, summary={"total": len(texts), "passed": n, "failed": len(texts) - n,
+                                                  "pass_rate": n / len(texts)})
+        path.write_text(json.dumps(grade))
+
+    def test_require_full_rubric_across_conditions_and_repetitions(self):
+        for config in ("with_skill", "old_skill", "without_target", "removed_section"):
+            for i in (1, 2):
+                d = self.add(f"eval-0/{config}/run-{i}", 1, 42)
+                self.rubric(d, ["easy", "hard"])
+        meta = self.root / "eval-0/eval_metadata.json"
+        target = self.root / "eval-0/with_skill/run-2"
+        for declaration in ({"assertions": ["hard", "easy"]}, {}):
+            meta.write_text(json.dumps(declaration))
+            for texts in (["easy"], ["easy", "easy"], ["easy", "bonus"], ["easy", "hard", "extra"]):
+                with self.subTest(declaration=declaration, texts=texts):
+                    self.rubric(target, texts)
+                    self.run_cli(False)
+        meta.write_text(json.dumps({"assertions": ["hard", "easy"]}))
+        self.rubric(target, ["hard", "easy"])
+        self.assertEqual(self.run_cli()["run_summary"]["with_skill"]["pass_rate"]["mean"], .5)
+
+    def test_all_arms_omitting_the_same_requirement_is_invalid(self):
+        for c in ("with_skill", "old_skill"):
+            d = self.add(f"eval-0/{c}", 1, 12)
+            self.rubric(d, ["easy"])
+        meta = self.root / "eval-0/eval_metadata.json"
+        for assertions in (["easy", "hard"], ["easy", "easy"], [" "], [], "easy"):
+            meta.write_text(json.dumps({"assertions": assertions}))
+            self.run_cli(False)
+
+    def test_correct_output_cannot_override_a_no_command_rule(self):
+        for name in ("with_skill", "removed_section"):
+            d = self.add(f"eval-0/{name}", 1, 20)
+            self.rubric(d, ["easy"])
+        (self.root / "eval-0/eval_metadata.json").write_text(json.dumps(
+            {"assertions": ["easy"], "command_policy": "forbid"}))
+        self.run_cli(False)  # Unknown command count.
+        for name, commands in [("with_skill", 1), ("removed_section", 0)]:
+            path = self.root / "eval-0" / name / "grading.json"
+            grade = json.loads(path.read_text())
+            grade["execution_metrics"]["commands"] = commands
+            path.write_text(json.dumps(grade))
+        b = self.run_cli()
+        self.assertEqual(b["run_summary"]["with_skill"]["pass_rate"]["mean"], 0)
+        self.assertEqual(b["run_summary"]["with_skill"]["answer_pass"]["mean"], 1)
+        self.assertEqual(b["run_summary"]["removed_section"]["pass_rate"]["mean"], 1)
+
+    def test_tied_ablations_have_no_discriminating_evidence(self):
+        for name in ("with_skill", "removed_section"):
+            d = self.add(f"eval-0/{name}", 2, 200)
+            self.rubric(d, ["easy"])
+        result = self.run_cli()
+        self.assertEqual(result["ablation"], {"wins": 0, "ties": 1, "losses": 0})
+        self.assertIn("inconclusive", (self.root / "benchmark.md").read_text().lower())

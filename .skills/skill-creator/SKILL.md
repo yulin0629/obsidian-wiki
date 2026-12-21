@@ -11,9 +11,9 @@ At a high level, the process of creating a skill goes like this:
 
 - Decide what you want the skill to do and roughly how it should do it
 - Write a draft of the skill
-- Create a few test prompts and run claude-with-access-to-the-skill on them
+- Draft realistic prompts and choose the outcomes to verify
 - Help the user evaluate the results both qualitatively and quantitatively
-  - While the runs happen in the background, draft some quantitative evals if there aren't any (if there are some, you can either use as is or modify if you feel something needs to change about them). Then explain them to the user (or if they already existed, explain the ones that already exist)
+  - Freeze the task, scoring criteria and controls before trials. Keep development and final evaluation scenarios separate.
   - Use the `eval-viewer/generate_review.py` script to show the user the results for them to look at, and also let them look at the quantitative metrics
 - Rewrite the skill based on feedback from the user's evaluation of the results (and also if there are any glaring flaws that become apparent from the quantitative benchmarks)
 - Repeat until you're satisfied
@@ -142,71 +142,35 @@ Try to explain to the model why things are important in lieu of heavy-handed mus
 
 After writing the skill draft, come up with 2-3 realistic test prompts — the kind of thing a real user would actually say. Share them with the user: [you don't have to use this exact language] "Here are a few test cases I'd like to try. Do these look right, or do you want to add more?" Then run them.
 
-Save test cases to `evals/evals.json`. Don't write assertions yet — just the prompts. You'll draft assertions in the next step while the runs are in progress.
+For scored comparisons, save the task, files, expected outcome and verifiable assertions in `evals/evals.json`. Include only requirements the user actually needs. Record preferences, optional safeguards and machine-specific knowledge separately. For subjective feedback without a reliable rubric use an unscored comparison.
 
-```json
-{
-  "skill_name": "example-skill",
-  "evals": [
-    {
-      "id": 1,
-      "prompt": "User's task prompt",
-      "expected_output": "Description of expected result",
-      "files": []
-    }
-  ]
-}
-```
-
-See `references/schemas.md` for the full schema (including the `assertions` field, which you'll add later).
+Use distinct scenarios for development and final evaluation. Give related phrasings the same stable `group`. Before a final run, lock the candidate and have an independent person or agent prepare fresh scenarios. Treat every viewed final result as development evidence on future iterations. See [trial records](references/schemas.md#benchmark_planjson).
 
 ## Running and evaluating test cases
 
 This section is one continuous sequence — don't stop partway through. Do NOT use `/skill-test` or any other testing skill.
 
-Before executing, put a `benchmark_plan.json` in a fresh `<skill-name>-workspace/iteration-N/`. Use a fresh benchmark ID. Record the model, actual numeric case IDs, ordered configurations (candidate first), and repetitions per case per configuration. This catches an entire missing case or pair.
+### Step 1. Freeze the plan
+
+Create `benchmark_plan.json` in a fresh iteration directory. Use a unique ID, actual model, numeric case IDs, ordered configurations and positive repetition count. A development example follows.
 
 ```json
-{"benchmark_id": "iteration-id", "model": "model-id", "eval_ids": [0, 1], "configurations": ["with_skill", "without_skill"], "runs_per_configuration": 3}
+{"benchmark_id":"iteration-id","model":"model-id","eval_ids":[1],"configurations":["with_skill","without_target"],"runs_per_configuration":3}
 ```
 
-### Step 1: Run paired trials
-
-For each case use fresh sessions with the same prompt, model, tools, input files, limits and scoring rules. Interleave configurations within each repetition. Keep baseline sessions independent of all candidate instructions. Use `eval-<ID>-<name>/<configuration>/run-<K>/` with K starting at 1. Save each attempt separately.
-
-**With-skill run:**
-
-```
-Execute this task:
-- Skill path: <path-to-skill>
-- Task: <eval prompt>
-- Input files: <eval files if any, or "none">
-- Save outputs to: <workspace>/iteration-<N>/eval-<ID>-<name>/with_skill/run-<K>/outputs/
-- Outputs to save: <what the user cares about — e.g., "the .docx file", "the final CSV">
-```
-
-**Baseline run** (same prompt, but the baseline depends on context):
-- **Creating a new skill**: no skill at all. Same prompt, no skill path, save to `without_skill/run-<K>/outputs/`.
-- **Improving an existing skill**: the old version. Before editing, snapshot the skill (`cp -r <skill-path> <workspace>/skill-snapshot/`), then point the baseline subagent at the snapshot. Save to `old_skill/run-<K>/outputs/`.
-
-Write an `eval_metadata.json` for each test case (assertions can be empty for now). Give each eval a descriptive name based on what it's testing — not just "eval-0". Use this name for the directory too. If this iteration uses new or modified eval prompts, create these files for each new eval directory — don't assume they carry over from previous iterations.
+Create `eval-1-routes/eval_metadata.json` before execution. Include all scored conditions. Keep scoring data away from the executor.
 
 ```json
-{
-  "eval_id": 0,
-  "eval_name": "descriptive-name-here",
-  "prompt": "The user's task prompt",
-  "assertions": []
-}
+{"eval_id":1,"eval_name":"routes","group":"boarding-deadline","prompt":"Boarding is at 17:02 UTC at Bay 4. Give the latest arrival time with zone and bay if I must arrive 15 minutes early. Do not execute commands.","command_policy":"forbid","assertions":["Gives the correct latest time and zone.","Names the correct bay."]}
 ```
 
-### Step 2: While runs are in progress, draft assertions
+Run `python -m scripts.trial_plan <iteration-dir> --skill-name <name> --stage development` from this skill directory. For a locked final comparison use `--stage holdout`. For held-out text tasks prepare the two [blind controls](references/schemas.md#blind-text-review) first. An integrated runner that freezes its own plans should do this once. The local history catches normalized repeats and named families. Review semantic overlap and previous trials from other machines independently.
 
-Don't just wait for the runs to finish — you can use this time productively. Draft quantitative assertions for each test case and explain them to the user. If assertions already exist in `evals/evals.json`, review them and explain what they check.
+### Step 2. Run paired trials
 
-Good assertions are objectively verifiable and have descriptive names — they should read clearly in the benchmark viewer so someone glancing at the results immediately understands what each one checks. Subjective skills (writing style, design quality) are better evaluated qualitatively — don't force assertions onto things that need human judgment.
+Keep prompts, fixtures, helper scripts, tools, limits and model constant. Randomize order inside each repetition. Use fresh sessions and save the requested output under `eval-<ID>-<name>/<configuration>/run-<K>/outputs/` starting at 1. For text use `answer.txt`. Capture complete tool results, including failed attempts. Set `command_policy` to `allow` for permitted fixture reads or `forbid` for zero shell commands.
 
-Update the `eval_metadata.json` files and `evals/evals.json` with the assertions once drafted. Also explain to the user what they'll see in the viewer — both the qualitative outputs and the quantitative benchmark.
+Use `with_skill` for the candidate, `old_skill` for the original snapshot and `removed_section` for the same candidate minus exactly one passage. Compare `without_target` (other available skills unchanged) separately from `no_skills` (all skill discovery and files disabled). Check the catalog and actual accessible files. Discard any unverifiable condition. Directly providing instructions tests their effect when supplied. Measure natural selection separately.
 
 ### Step 3: As runs complete, capture timing data
 
@@ -222,7 +186,7 @@ A wrong answer with complete evidence stays in the comparison. A failed runner, 
 
 Once all runs are done:
 
-1. **Grade each run** — spawn a grader subagent (or grade inline) that reads `agents/grader.md` and evaluates each assertion against the outputs. Save results to `grading.json` in each run directory. The grading.json expectations array must use the fields `text`, `passed`, and `evidence` (not `name`/`met`/`details` or other variants) — the viewer depends on these exact field names. For assertions that can be checked programmatically, write and run a script rather than eyeballing it — scripts are faster, more reliable, and can be reused across iterations.
+1. For fixed answers, grade the entire value programmatically. For declared rubrics, follow `agents/grader.md` and grade each exact assertion once with evidence. Save `grading.json` per trial. For cases with controls, keep `execution.json` and run `python -m scripts.blind_review <iteration-dir>` once. Give only the masked packet to independent reviewers. Follow [blind text review](references/schemas.md#blind-text-review). Aggregation reads their votes directly.
 
 2. **Aggregate into benchmark** — run the aggregation script from the skill-creator directory:
    ```bash
@@ -230,7 +194,7 @@ Once all runs are done:
    ```
    Use the new `benchmark.json` and `benchmark.md` only when the command succeeds. The signed delta for two configurations is the first minus the second. For additional conditions compare the labeled columns.
 
-   For a deletion decision include the original, revised and no-instructions conditions. Also rerun the relevant case with just the disputed passage removed from the revised version. Keep scripts and fixtures identical. Check correctness, material mistakes, wall time, total tokens, cached and uncached input, output and tool calls. Report sample counts, ranges and limits. Equal accuracy alone cannot establish that a passage is dispensable.
+   For pruning, compare all five conditions. Report complete tasks, partial scores, rule violations, elapsed time, cache breakdown, tools, sample counts and ranges. Inspect every regression and check boundary cases where the passage could change the outcome. All ties are inconclusive. Keep development scores out of the held-out comparison. Require independent review before removing guidance. A smaller token total alone cannot establish lower spending.
 
 3. **Do an analyst pass** — read the benchmark data and surface patterns the aggregate stats might hide. See `agents/analyzer.md` (the "Analyzing Benchmark Results" section) for what to look for — things like assertions that always pass regardless of skill (non-discriminating), high-variance evals (possibly flaky), and time/token tradeoffs.
 
@@ -280,7 +244,7 @@ When the user tells you they're done, read `feedback.json`:
 }
 ```
 
-Empty feedback means the user thought it was fine. Focus your improvements on the test cases where the user had specific complaints.
+Missing feedback does not count as acceptance. Check measured failures, reviewer feedback and the requirements before revising the skill.
 
 Kill the viewer server when you're done with it:
 
@@ -311,29 +275,29 @@ This task is pretty important (we are trying to create billions a year in econom
 After improving the skill:
 
 1. Apply your improvements to the skill
-2. Rerun all test cases into a new `iteration-<N+1>/` directory, including baseline runs. If you're creating a new skill, the baseline is always `without_skill` (no skill) — that stays the same across iterations. If you're improving an existing skill, use your judgment on what makes sense as the baseline: the original version the user came in with, or the previous iteration.
+2. Rerun development cases with the same baseline definitions and fresh sessions in `iteration-<N+1>/`. Use separate untouched scenarios only after the candidate is frozen.
 3. Launch the reviewer with `--previous-workspace` pointing at the previous iteration
 4. Wait for the user to review and tell you they're done
 5. Read the new feedback, improve again, repeat
 
 Keep going until:
 - The user says they're happy
-- The feedback is all empty (everything looks good)
+- The agreed acceptance criteria are met and there are no outstanding review findings
 - You're not making meaningful progress
 
 ---
 
-## Advanced: Blind comparison
+## Optional qualitative comparison
 
 For situations where you want a more rigorous comparison between two versions of a skill (e.g., the user asks "is the new version actually better?"), there's a blind comparison system. Read `agents/comparator.md` and `agents/analyzer.md` for the details. The basic idea is: give two outputs to an independent agent without telling it which is which, and let it judge quality. Then analyze why the winner won.
 
-This is optional, requires subagents, and most users won't need it. The human review loop is usually sufficient.
+This qualitative exercise is separate from the scored blind text protocol.
 
 ---
 
 ## Description Optimization
 
-The description field in SKILL.md frontmatter is the primary mechanism that determines whether Claude invokes a skill. After creating or improving a skill, offer to optimize the description for better triggering accuracy.
+The description field in SKILL.md frontmatter is the primary mechanism that determines whether Claude invokes a skill. Use this optional workflow when the task calls for improving skill selection.
 
 ### Step 1: Generate trigger eval queries
 
@@ -341,8 +305,10 @@ Create 20 eval queries — a mix of should-trigger and should-not-trigger. Save 
 
 ```json
 [
-  {"query": "the user prompt", "should_trigger": true},
-  {"query": "another prompt", "should_trigger": false}
+  {"query":"Create an invoice from May orders","group":"orders","should_trigger":true},
+  {"query":"Convert this quote into a bill","group":"quotes","should_trigger":true},
+  {"query":"Summarize the order backlog","group":"backlog","should_trigger":false},
+  {"query":"Proofread the quote","group":"proofreading","should_trigger":false}
 ]
 ```
 
@@ -383,28 +349,18 @@ Save the eval set to the workspace, then run in the background:
 python -m scripts.run_loop \
   --eval-set <path-to-trigger-eval.json> \
   --skill-path <path-to-skill> \
-  --model <model-id-powering-this-session> \
+  --model <claude-model-id> \
   --max-iterations 5 \
   --verbose
 ```
 
-Use the model ID from your system prompt (the one powering the current session) so the triggering test matches what the user actually experiences.
+Use a model accepted by the target Claude CLI and record its identity. Each query runs in a temporary project with the candidate's actual name and a unique inert body. The startup list must include that name. A successful correlated Skill or Read result and the candidate body confirm loading. Attempts and denials are reported separately. A positive requires enough confirmed loads. A negative requires the attempt rate to stay below the threshold. Neither result measures task completion.
 
-While it runs, periodically tail the output to give the user updates on which iteration it's on and what the scores look like.
+The default split reserves about 40% of scenario groups. Both partitions need positive and negative examples. Select the earliest best training score, then evaluate that frozen description once on the held-out partition. The report shows training and held-out scores separately. `--holdout 0` is for development only. Use new final groups after seeing results, including after an interrupted reservation.
 
-This handles the full optimization loop automatically. It splits the eval set into 60% train and 40% held-out test, evaluates the current description (running each query 3 times to get a reliable trigger rate), then calls Claude to propose improvements based on what failed. It re-evaluates each new description on both train and test, iterating up to 5 times. When it's done, it opens an HTML report in the browser showing the results per iteration and returns JSON with `best_description` — selected by test score rather than train score to avoid overfitting.
+### Step 4. Review the candidate
 
-### How skill triggering works
-
-Understanding the triggering mechanism helps design better eval queries. Skills appear in Claude's `available_skills` list with their name + description, and Claude decides whether to consult a skill based on that description. The important thing to know is that Claude only consults skills for tasks it can't easily handle on its own — simple, one-step queries like "read this PDF" may not trigger a skill even if the description matches perfectly, because Claude can handle them directly with basic tools. Complex, multi-step, or specialized queries reliably trigger skills when the description matches.
-
-This means your eval queries should be substantive enough that Claude would actually benefit from consulting a skill. Simple queries like "read file X" are poor test cases — they won't trigger skills regardless of description quality.
-
-### Step 4: Apply the result
-
-Take `best_description` from the JSON output and update the skill's SKILL.md frontmatter. Show the user before/after and report the scores.
-
----
+Review false positives, missed loads and permission failures separately. Compare the selected description against the original on a common fresh set before recommending any change. Check actual production visibility separately. Never apply a description solely because it won on training examples.
 
 ### Package and Present (only if `present_files` tool is available)
 
