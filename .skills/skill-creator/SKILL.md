@@ -354,7 +354,7 @@ python -m scripts.run_loop \
   --verbose
 ```
 
-Use a model accepted by the target Claude CLI and record its identity. Each query runs in a temporary project with the candidate's actual name and a unique inert body. The startup list must include that name. A successful correlated Skill or Read result and the candidate body confirm loading. Attempts and denials are reported separately. A positive requires enough confirmed loads. A negative requires the attempt rate to stay below the threshold. Neither result measures task completion.
+Use a model accepted by the target Claude CLI and record its identity. Each query runs in a temporary project with the candidate's actual name and a unique inert body. The startup list must include that name. A successful correlated Skill or Read result and the candidate body confirm loading. Attempts and denials are reported separately. A failed target tool needs a matching permission denial in the final record. Other target errors invalidate the run. A positive requires enough confirmed loads. A negative requires the attempt rate to stay below the threshold. Neither result measures task completion.
 
 The default split reserves about 40% of scenario groups. Both partitions need positive and negative examples. Select the earliest best training score, then evaluate that frozen description once on the held-out partition. The report shows training and held-out scores separately. `--holdout 0` is for development only. Use new final groups after seeing results, including after an interrupted reservation.
 

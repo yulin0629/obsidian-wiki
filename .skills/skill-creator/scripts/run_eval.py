@@ -59,7 +59,7 @@ def observe(stream, path, marker):
     initialized = complete = loaded = answered = False
     awaiting_body = 0
     pending, seen = {}, set()
-    denied = 0
+    failures = set()
     for line in stream.splitlines():
         if not line.strip():
             continue
@@ -78,6 +78,12 @@ def observe(stream, path, marker):
         elif kind == "result":
             if event.get("is_error") or event.get("subtype") != "success":
                 raise RuntimeError("Claude returned an error result")
+            # A failed tool may be a missing file or a CLI error. Correlate
+            # permission decisions by tool and ID, never by message wording.
+            denials = {(d["tool_use_id"], d["tool_name"]) for d in event.get("permission_denials", [])
+                       if d["tool_use_id"] in seen}
+            if failures != denials:
+                raise RuntimeError("Tool error or inconsistent permission evidence")
             complete = True
         elif kind in ("assistant", "user"):
             if not initialized:
@@ -105,7 +111,7 @@ def observe(stream, path, marker):
                     tool = pending.pop(key)
                     details = event.get("tool_use_result")
                     if block.get("is_error") or (isinstance(details, dict) and details.get("success") is False):
-                        denied += 1
+                        failures.add((key, tool))
                     elif tool == "Read":
                         if marker not in str(block.get("content", "")):
                             raise RuntimeError("Candidate body missing from read result")
@@ -117,7 +123,7 @@ def observe(stream, path, marker):
                     awaiting_body -= 1
     if not initialized or not complete or not answered or pending or awaiting_body:
         raise RuntimeError("Incomplete trigger evidence")
-    return {"attempted": bool(seen), "denied": bool(denied), "loaded": loaded}
+    return {"attempted": bool(seen), "denied": bool(failures), "loaded": loaded}
 
 
 def evaluate_query(query, path, marker, timeout, model):

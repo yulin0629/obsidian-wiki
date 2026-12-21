@@ -44,9 +44,9 @@ if mode.startswith('trigger'):
         assert '--strict-mcp-config' in sys.argv and '--no-session-persistence' in sys.argv
         assert not pathlib.Path('sentinel').exists()
     wrong = mode == 'trigger_other'
-    read = mode in ('trigger_read','trigger_other','trigger_read_denied','trigger_empty')
+    read = mode in ('trigger_read','trigger_other','trigger_read_denied','trigger_empty','trigger_no_file')
     target = pathlib.Path('/elsewhere') / path.name if wrong else path.absolute()
-    denied = mode in ('trigger_denied','trigger_read_denied','trigger_retry')
+    denied = mode in ('trigger_denied','trigger_read_denied','trigger_retry','trigger_no_file','trigger_broken')
     tool = 'Read' if read else 'Skill'
     args = {'file_path':str(target)} if read else {'skill':name}
     print(json.dumps({'type':'assistant','message':{'content':[
@@ -54,6 +54,8 @@ if mode.startswith('trigger'):
     ]}}))
     if mode != 'trigger_unresolved':
         text = 'denied' if denied else 'Launching skill: '+name
+        if mode == 'trigger_no_file': text = 'File does not exist'
+        if mode == 'trigger_broken': text = 'Unknown skill: example'
         if read and not denied: text = '' if mode=='trigger_empty' else path.read_text()
         print(json.dumps({'type':'user','message':{'content':[
             {'type':'tool_result','tool_use_id':'bad' if mode=='trigger_mismatch' else 'id1',
@@ -63,7 +65,7 @@ if mode.startswith('trigger'):
             {'type':'tool_use','id':'id2','name':'Skill','input':args}]}}))
         print(json.dumps({'type':'user','message':{'content':[
             {'type':'tool_result','tool_use_id':'id2','content':'Launching skill: '+name}]}}))
-    if mode in ('trigger','trigger_isolated','trigger_retry','trigger_mismatch'):
+    if mode in ('trigger','trigger_isolated','trigger_retry','trigger_mismatch','trigger_wrong_denial'):
         print(json.dumps({'type':'user','message':{'content':[{'type':'text','text':path.read_text()}]}}))
     if mode == 'trigger_truncated':
         sys.exit(0)
@@ -73,7 +75,10 @@ else:
     print(json.dumps({'type':'stream_event','event':{'type':'message_stop'}}))
 if mode != 'empty_success':
     print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'done'}]}}))
-print(json.dumps({'type':'result','subtype': 'error_during_execution' if mode == 'error_result' else 'success',
+denials = []
+if mode in ('trigger_denied','trigger_read_denied','trigger_retry','trigger_wrong_denial'):
+    denials.append({'tool_name':tool,'tool_use_id':'id1','tool_input':args})
+print(json.dumps({'type':'result','permission_denials':denials,'subtype': 'error_during_execution' if mode == 'error_result' else 'success',
     'is_error': mode == 'error_result'}), end='')
 if mode == 'trigger_exit_error':
     sys.exit(7)
@@ -128,6 +133,11 @@ class TriggerEvaluationTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(RuntimeError):
                 self.query(mode)
         self.assertFalse((self.root / '.claude').exists())
+
+    def test_tool_failures_are_not_permission_decisions(self):
+        for mode in ('trigger_broken', 'trigger_no_file', 'trigger_wrong_denial'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, 'permission'):
+                self.query(mode)
 
     def test_denied_is_reported_separately(self):
         with patch.dict(os.environ, {'EVAL_TEST_MODE': 'trigger_denied'}):
